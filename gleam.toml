@@ -1,0 +1,10 @@
+name = "silico_gpu"
+version = "0.1.0"
+target = "erlang"
+description = "Read-only GPU discovery, memory model, compute/graphics roles, PCIe geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "haruno-haru", repo = "silico_gpu" }
+
+[dependencies]
+
+[dev-dependencies]

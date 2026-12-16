@@ -1,0 +1,1380 @@
+-module(silico_gpu_linux_pure).
+
+-include_lib("kernel/include/file.hrl").
+
+-export([
+    probe_raw/0,
+    resolve_realpath/1,
+    resolve_sysfs_realpath/1,
+    parse_nvidia_version/1,
+    parse_nvidia_information/1,
+    parse_mali_gpuinfo/1,
+    parse_amdgpu_pp_dpm_sclk/1,
+    is_excluded_drm_driver/1
+]).
+
+-spec probe_raw() -> {ok, map()} | {error, term()}.
+probe_raw() ->
+    case os:type() of
+        {unix, linux} ->
+            case filelib:is_dir("/sys") of
+                false ->
+                    {error, sysfs_unavailable};
+                true ->
+                    Host = silico_gpu_normalize:detect_host(),
+                    KernelRel = read_trimmed("/proc/sys/kernel/osrelease"),
+                    {Devs1, MsmRender, W1, C1} = probe_drm(),
+                    {Devs2, W2, C2} = probe_kfd(),
+                    {Devs3, W3, C3} = probe_mali_kbase(),
+                    {Devs4, W4, C4} = probe_adreno_and_kgsl(MsmRender),
+                    {Devs5, W5, C5} = probe_nvgpu(),
+                    {Devs6, W6, C6} = probe_nvidia_proc(),
+                    {Devs7, W7, C7} = probe_pci_gpus(),
+                    Complete = C1 andalso C2 andalso C3 andalso C4 andalso C5 andalso C6 andalso C7,
+                    Base = #{
+                        os => maps:get(os, Host),
+                        arch => maps:get(arch, Host),
+                        complete => Complete,
+                        warnings => W1 ++ W2 ++ W3 ++ W4 ++ W5 ++ W6 ++ W7,
+                        raw_devices => Devs1 ++ Devs2 ++ Devs3 ++ Devs4 ++ Devs5 ++ Devs6 ++ Devs7
+                    },
+                    {ok, maybe_put(Base, kernel_release, KernelRel)}
+            end;
+        _ ->
+            {error, unsupported_os}
+    end.
+
+%% ---------------- Probe 1: /sys/class/drm ----------------
+
+probe_drm() ->
+    case prim_file:list_dir("/sys/class/drm") of
+        {ok, Entries} ->
+            {Grouped, W0} = group_drm_entries(lists:sort(Entries), #{}, []),
+            {Devs, MsmRender, W1} = maps:fold(
+                fun(PhysDir, Info, {DAcc, MsmAcc, WAcc}) ->
+                    handle_drm_group(PhysDir, Info, DAcc, MsmAcc, WAcc)
+                end,
+                {[], undefined, W0},
+                Grouped
+            ),
+            {Devs, MsmRender, W1, true};
+        {error, enoent} ->
+            {[], undefined, [], true};
+        {error, enotdir} ->
+            {[], undefined, [], true};
+        {error, _} ->
+            {[], undefined, [<<"sysfs_dir_unreadable:drm">>], false}
+    end.
+
+group_drm_entries([], Acc, Warnings) ->
+    {Acc, Warnings};
+group_drm_entries([Entry | Rest], Acc, Warnings) ->
+    case classify_drm_node_name(Entry) of
+        ignore ->
+            group_drm_entries(Rest, Acc, Warnings);
+        {Kind, Entry} ->
+            CDir = "/sys/class/drm/" ++ Entry,
+            case resolve_class_phys_dir(CDir) of
+                error ->
+                    group_drm_entries(Rest, Acc, [<<"vanished_sysfs_device:drm">> | Warnings]);
+                {ok, PhysDir} ->
+                    Prev = maps:get(PhysDir, Acc, #{card => undefined, render => undefined}),
+                    Updated =
+                        case {Kind, maps:get(Kind, Prev)} of
+                            {K, undefined} -> Prev#{K => Entry};
+                            {K, Old} when Entry < Old -> Prev#{K => Entry};
+                            _ -> Prev
+                        end,
+                    group_drm_entries(Rest, Acc#{PhysDir => Updated}, Warnings)
+            end
+    end.
+
+classify_drm_node_name(Name) ->
+    case string:find(Name, "-") =/= nomatch of
+        true ->
+            ignore;
+        false ->
+            case Name of
+                "renderD" ++ Digits when Digits =/= "" ->
+                    case all_digits(Digits) of
+                        true -> {render, Name};
+                        false -> ignore
+                    end;
+                "card" ++ Digits when Digits =/= "" ->
+                    case all_digits(Digits) of
+                        true -> {card, Name};
+                        false -> ignore
+                    end;
+                _ ->
+                    ignore
+            end
+    end.
+
+handle_drm_group(PhysDir, #{card := CardName, render := RenderName}, DAcc, MsmAcc, WAcc) ->
+    {Drv, DrvVer} = read_driver_and_version(PhysDir),
+    ModName = read_module_name(PhysDir),
+    DtCompat = read_dt_compatible(PhysDir),
+    IsMsmDisplay = is_msm_display_controller(Drv, ModName, DtCompat),
+    case IsMsmDisplay of
+        true ->
+            NewMsm = pick_msm_render(MsmAcc, RenderName, CardName),
+            {DAcc, NewMsm, WAcc};
+        false ->
+            case should_include_drm(Drv, ModName, RenderName) of
+                false ->
+                    {DAcc, MsmAcc, WAcc};
+                true ->
+                    {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
+                    PrimaryName =
+                        case RenderName of
+                            undefined -> CardName;
+                            R -> R
+                        end,
+                    PrimaryNode = "/dev/dri/" ++ PrimaryName,
+                    {DevAccess, WNew} = check_dev_node(PrimaryNode),
+                    RtStatus = read_trimmed(PhysDir ++ "/power/runtime_status"),
+                    IsSuspended = RtStatus =:= <<"suspended">>,
+
+                    Details0 = #{<<"linux.subsystem">> => <<"drm">>},
+                    Details1 = maybe_put_bin(Details0, <<"drm.render_node">>, opt_dri_path(RenderName)),
+                    Details2 = maybe_put_bin(Details1, <<"drm.card_node">>, opt_dri_path(CardName)),
+                    Details3 = maybe_put_bin(Details2, <<"linux.power_runtime_status">>, RtStatus),
+                    Details4 = maybe_put_bin(Details3, <<"dt.compatible">>, DtCompat),
+                    Details5 = maybe_put_bin(Details4, <<"acpi.hid">>, read_trimmed(PhysDir ++ "/firmware_node/hid")),
+                    Details6 = maybe_put_bin(Details5, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+
+                    {ExtraFields, ExtraDetails} = enrich_drm_driver(PhysDir, Drv, ModName, Bus, IsSuspended),
+                    DetailsF = maps:merge(Details6, ExtraDetails),
+                    Dev0 = maps:merge(#{
+                        id => list_to_binary(PhysDir),
+                        name => list_to_binary(PrimaryName),
+                        bus => drm_bus(Bus, Drv, ModName, PciMap),
+                        phase => 1,
+                        priority => 20,
+                        state => ready,
+                        iommu_groups => read_iommu_groups(PhysDir),
+                        details => DetailsF
+                    }, ExtraFields),
+                    Dev1 = maps:merge(Dev0, DevAccess),
+                    Dev2 = maybe_put(Dev1, driver, first_defined([Drv, ModName])),
+                    Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                    Dev4 = maybe_put(Dev3, pci, PciMap),
+                    Dev5 = maybe_put(Dev4, numa_node, Numa),
+                    {[Dev5 | DAcc], MsmAcc, WNew ++ WAcc}
+            end
+    end.
+
+pick_msm_render(Existing, RenderName, CardName) ->
+    Chosen =
+        case RenderName of
+            undefined -> CardName;
+            R -> R
+        end,
+    case {Existing, Chosen} of
+        {E, undefined} ->
+            E;
+        {undefined, C} ->
+            C;
+        {E, C} ->
+            ER = lists:prefix("renderD", E),
+            CR = lists:prefix("renderD", C),
+            if
+                CR andalso not ER -> C;
+                ER =:= CR andalso C < E -> C;
+                true -> E
+            end
+    end.
+
+is_msm_display_controller(<<"msm_dpu">>, _, _) -> true;
+is_msm_display_controller(<<"msm_mdp">>, _, _) -> true;
+is_msm_display_controller(_, <<"msm">>, DtCompat) when is_binary(DtCompat) ->
+    binary:match(DtCompat, [<<"dpu">>, <<"mdp">>, <<"mdss">>]) =/= nomatch;
+is_msm_display_controller(_, _, _) -> false.
+
+should_include_drm(Drv, Mod, RenderName) ->
+    case is_excluded_drm_driver(Drv) orelse is_excluded_drm_driver(Mod) of
+        true ->
+            false;
+        false ->
+            case {Drv, Mod} of
+                {<<"vc4">>, _} -> RenderName =/= undefined;
+                {<<"vc4-drm">>, _} -> RenderName =/= undefined;
+                {_, <<"vc4">>} -> RenderName =/= undefined;
+                {<<"virtio-pci">>, _} -> RenderName =/= undefined;
+                {<<"virtio_gpu">>, _} -> RenderName =/= undefined;
+                {_, <<"virtio_gpu">>} -> RenderName =/= undefined;
+                _ ->
+                    RenderName =/= undefined orelse
+                        is_known_gpu_drm_driver(Drv) orelse
+                        is_known_gpu_drm_driver(Mod)
+            end
+    end.
+
+-spec is_excluded_drm_driver(binary() | undefined) -> boolean().
+is_excluded_drm_driver(<<"simple-framebuffer">>) -> true;
+is_excluded_drm_driver(<<"simpledrm">>) -> true;
+is_excluded_drm_driver(<<"efifb">>) -> true;
+is_excluded_drm_driver(<<"vesafb">>) -> true;
+is_excluded_drm_driver(<<"ofdrm">>) -> true;
+is_excluded_drm_driver(<<"ast">>) -> true;
+is_excluded_drm_driver(<<"mgag200">>) -> true;
+is_excluded_drm_driver(<<"bochs-drm">>) -> true;
+is_excluded_drm_driver(<<"bochs">>) -> true;
+is_excluded_drm_driver(<<"cirrus">>) -> true;
+is_excluded_drm_driver(<<"qxl">>) -> true;
+is_excluded_drm_driver(<<"hyperv_drm">>) -> true;
+is_excluded_drm_driver(<<"vboxvideo">>) -> true;
+is_excluded_drm_driver(<<"vkms">>) -> true;
+is_excluded_drm_driver(<<"vgem">>) -> true;
+is_excluded_drm_driver(<<"udl">>) -> true;
+is_excluded_drm_driver(<<"evdi">>) -> true;
+is_excluded_drm_driver(<<"linlondp">>) -> true;
+is_excluded_drm_driver(<<"komeda">>) -> true;
+is_excluded_drm_driver(<<"rockchip-drm">>) -> true;
+is_excluded_drm_driver(<<"sun4i-drm">>) -> true;
+is_excluded_drm_driver(<<"imx-drm">>) -> true;
+is_excluded_drm_driver(<<"meson-drm">>) -> true;
+is_excluded_drm_driver(<<"mediatek-drm">>) -> true;
+is_excluded_drm_driver(<<"exynos-drm">>) -> true;
+is_excluded_drm_driver(<<"tidss">>) -> true;
+is_excluded_drm_driver(<<"rcar-du">>) -> true;
+is_excluded_drm_driver(<<"armada-drm">>) -> true;
+is_excluded_drm_driver(<<"sti-drm">>) -> true;
+is_excluded_drm_driver(<<"hdlcd">>) -> true;
+is_excluded_drm_driver(<<"malidp">>) -> true;
+is_excluded_drm_driver(<<"pl111_drm">>) -> true;
+is_excluded_drm_driver(<<"atmel-hlcdc">>) -> true;
+is_excluded_drm_driver(<<"fsl-dcu-drm">>) -> true;
+is_excluded_drm_driver(<<"stm-ltdc">>) -> true;
+is_excluded_drm_driver(<<"ingenic-drm">>) -> true;
+is_excluded_drm_driver(<<"mcde">>) -> true;
+is_excluded_drm_driver(<<"kirin-drm">>) -> true;
+is_excluded_drm_driver(<<"hisilicon">>) -> true;
+is_excluded_drm_driver(<<"msm_dpu">>) -> true;
+is_excluded_drm_driver(_) -> false.
+
+is_known_gpu_drm_driver(<<"nvidia">>) -> true;
+is_known_gpu_drm_driver(<<"amdgpu">>) -> true;
+is_known_gpu_drm_driver(<<"radeon">>) -> true;
+is_known_gpu_drm_driver(<<"i915">>) -> true;
+is_known_gpu_drm_driver(<<"xe">>) -> true;
+is_known_gpu_drm_driver(<<"nouveau">>) -> true;
+is_known_gpu_drm_driver(<<"nova">>) -> true;
+is_known_gpu_drm_driver(<<"asahi">>) -> true;
+is_known_gpu_drm_driver(<<"panthor">>) -> true;
+is_known_gpu_drm_driver(<<"panfrost">>) -> true;
+is_known_gpu_drm_driver(<<"lima">>) -> true;
+is_known_gpu_drm_driver(<<"v3d">>) -> true;
+is_known_gpu_drm_driver(<<"etnaviv">>) -> true;
+is_known_gpu_drm_driver(<<"powervr">>) -> true;
+is_known_gpu_drm_driver(<<"pvrsrvkm">>) -> true;
+is_known_gpu_drm_driver(<<"vmwgfx">>) -> true;
+is_known_gpu_drm_driver(_) -> false.
+
+drm_bus(pci, _Drv, _Mod, Pci) when is_map(Pci) -> pci;
+drm_bus(_, <<"virtio_gpu">>, _, undefined) -> virtual;
+drm_bus(_, _, <<"virtio_gpu">>, undefined) -> virtual;
+drm_bus(Bus, _, _, _) -> Bus.
+
+enrich_drm_driver(PhysDir, <<"amdgpu">>, _Mod, _Bus, IsSuspended) ->
+    enrich_amdgpu(PhysDir, IsSuspended);
+enrich_drm_driver(PhysDir, <<"i915">>, _Mod, _Bus, IsSuspended) ->
+    enrich_i915(PhysDir, IsSuspended);
+enrich_drm_driver(PhysDir, <<"xe">>, _Mod, _Bus, IsSuspended) ->
+    enrich_xe(PhysDir, IsSuspended);
+enrich_drm_driver(PhysDir, _Drv, _Mod, soc, _IsSuspended) ->
+    {read_devfreq(PhysDir), #{}};
+enrich_drm_driver(PhysDir, _Drv, _Mod, _Bus, _IsSuspended) ->
+    {read_devfreq(PhysDir), #{}}.
+
+enrich_amdgpu(PhysDir, IsSuspended) ->
+    Vram = read_pos_dec_int(PhysDir ++ "/mem_info_vram_total"),
+    Gtt = read_pos_dec_int(PhysDir ++ "/mem_info_gtt_total"),
+    Vbios = read_trimmed(PhysDir ++ "/vbios_version"),
+    ProdName = read_trimmed(PhysDir ++ "/product_name"),
+    IsApu = filelib:is_regular(PhysDir ++ "/smartshift_apu_power"),
+    GcVer = read_amdgpu_gc_version(PhysDir),
+    ClkFields =
+        case IsSuspended of
+            true ->
+                #{};
+            false ->
+                case prim_file:read_file(PhysDir ++ "/pp_dpm_sclk") of
+                    {ok, Bin} -> parse_amdgpu_pp_dpm_sclk(Bin);
+                    _ -> #{}
+                end
+        end,
+    F0 = maybe_put(ClkFields, vram_bytes, Vram),
+    F1 = maybe_put(F0, model, ProdName),
+    D0 = maybe_put(#{}, <<"amdgpu.gtt_total_bytes">>, Gtt),
+    D1 = maybe_put_bin(D0, <<"amdgpu.vbios_version">>, Vbios),
+    D2 = maybe_put_bin(D1, <<"amdgpu.gc_version">>, GcVer),
+    D3 = case IsApu of true -> D2#{<<"amdgpu.is_apu">> => true}; false -> D2 end,
+    {F1, D3}.
+
+read_amdgpu_gc_version(PhysDir) ->
+    GcDir = PhysDir ++ "/ip_discovery/die/0/GC/0",
+    case {read_dec_int(GcDir ++ "/major"), read_dec_int(GcDir ++ "/minor"), read_dec_int(GcDir ++ "/revision")} of
+        {Maj, Min, Rev} when is_integer(Maj), is_integer(Min), is_integer(Rev), Maj >= 0, Min >= 0, Rev >= 0 ->
+            iolist_to_binary(io_lib:format("~B.~B.~B", [Maj, Min, Rev]));
+        _ ->
+            undefined
+    end.
+
+-spec parse_amdgpu_pp_dpm_sclk(binary()) -> map().
+parse_amdgpu_pp_dpm_sclk(Bin) when is_binary(Bin) ->
+    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    {Vals, Cur} = lists:foldl(
+        fun(Line, {VAcc, CAcc}) ->
+            case parse_dpm_line(binary_to_list(Line)) of
+                {ok, Mhz, true} -> {[Mhz | VAcc], Mhz};
+                {ok, Mhz, false} -> {[Mhz | VAcc], CAcc};
+                error -> {VAcc, CAcc}
+            end
+        end,
+        {[], undefined},
+        Lines
+    ),
+    M0 =
+        case Vals of
+            [] -> #{};
+            _ -> #{min_freq_khz => lists:min(Vals) * 1000, max_freq_khz => lists:max(Vals) * 1000}
+        end,
+    case Cur of
+        undefined -> M0;
+        C -> M0#{cur_freq_khz => C * 1000}
+    end.
+
+parse_dpm_line(Line) ->
+    IsCur = string:find(Line, "*") =/= nomatch,
+    case string:split(Line, ":") of
+        [_Idx, Rest] ->
+            Toks = string:tokens(Rest, " \t*"),
+            find_mhz_token(Toks, IsCur);
+        _ ->
+            error
+    end.
+
+find_mhz_token([], _IsCur) ->
+    error;
+find_mhz_token([Tok | Rest], IsCur) ->
+    Lower = string:lowercase(Tok),
+    case ends_with(Lower, "mhz") of
+        true ->
+            NumStr = lists:sublist(Lower, length(Lower) - 3),
+            case safe_pos_int(NumStr) of
+                Mhz when is_integer(Mhz), Mhz > 0 -> {ok, Mhz, IsCur};
+                _ -> find_mhz_token(Rest, IsCur)
+            end;
+        false ->
+            find_mhz_token(Rest, IsCur)
+    end.
+
+enrich_i915(PhysDir, IsSuspended) ->
+    Lmem = read_pos_dec_int(PhysDir ++ "/lmem_total_bytes"),
+    GtDir = PhysDir ++ "/gt/gt0",
+    MinMhz = read_pos_dec_int(GtDir ++ "/rps_RPn_freq_mhz"),
+    MaxMhz = read_pos_dec_int(GtDir ++ "/rps_RP0_freq_mhz"),
+    CurMhz =
+        case IsSuspended of
+            true -> undefined;
+            false -> read_pos_dec_int(GtDir ++ "/rps_act_freq_mhz")
+        end,
+    F0 = maybe_put(#{}, vram_bytes, Lmem),
+    F1 = maybe_put(F0, min_freq_khz, scale_opt(MinMhz, 1000)),
+    F2 = maybe_put(F1, max_freq_khz, scale_opt(MaxMhz, 1000)),
+    F3 = maybe_put(F2, cur_freq_khz, scale_opt(CurMhz, 1000)),
+    {F3, #{}}.
+
+enrich_xe(PhysDir, IsSuspended) ->
+    FreqDir = PhysDir ++ "/tile0/gt0/freq0",
+    MinMhz = read_pos_dec_int(FreqDir ++ "/rpn_freq"),
+    MaxMhz = read_pos_dec_int(FreqDir ++ "/rp0_freq"),
+    CurMhz =
+        case IsSuspended of
+            true -> undefined;
+            false -> read_pos_dec_int(FreqDir ++ "/act_freq")
+        end,
+    HasVram = filelib:is_dir(PhysDir ++ "/tile0/memory/freq0"),
+    F0 = maybe_put(#{}, min_freq_khz, scale_opt(MinMhz, 1000)),
+    F1 = maybe_put(F0, max_freq_khz, scale_opt(MaxMhz, 1000)),
+    F2 = maybe_put(F1, cur_freq_khz, scale_opt(CurMhz, 1000)),
+    D0 = case HasVram of true -> #{<<"xe.has_vram">> => true}; false -> #{} end,
+    {F2, D0}.
+
+%% ---------------- Probe 2: AMD KFD In-RAM Topology (Zero Wake) ----------------
+
+probe_kfd() ->
+    NodesDir = "/sys/class/kfd/kfd/topology/nodes",
+    KfdAcc =
+        case file:read_link_info("/dev/kfd", [raw]) of
+            {ok, _} -> is_dev_rw("/dev/kfd");
+            _ -> undefined
+        end,
+    list_dir_fold(NodesDir, <<"kfd">>, fun(Entry, {DAcc, WAcc}) ->
+        case all_digits(Entry) of
+            false ->
+                {DAcc, WAcc};
+            true ->
+                NDir = NodesDir ++ "/" ++ Entry,
+                case prim_file:read_file(NDir ++ "/properties") of
+                    {ok, PropsBin} ->
+                        Props = parse_kv_space(PropsBin),
+                        Simd = maps:get(<<"simd_count">>, Props, 0),
+                        GfxVer = maps:get(<<"gfx_target_version">>, Props, 0),
+                        case Simd > 0 orelse GfxVer > 0 of
+                            false ->
+                                {DAcc, WAcc};
+                            true ->
+                                SimdPerCu = maps:get(<<"simd_per_cu">>, Props, 0),
+                                Cu =
+                                    case Simd > 0 andalso SimdPerCu > 0 andalso (Simd rem SimdPerCu) =:= 0 of
+                                        true -> Simd div SimdPerCu;
+                                        false -> undefined
+                                    end,
+                                Arch = silico_gpu_normalize:format_amd_gfx_version(GfxVer),
+                                MaxClk = maps:get(<<"max_engine_clk_fcompute">>, Props, 0),
+                                CpuCores = maps:get(<<"cpu_cores_count">>, Props, 0),
+                                WaveSize = maps:get(<<"wave_front_size">>, Props, 0),
+                                LdsKb = maps:get(<<"lds_size_in_kb">>, Props, 0),
+                                RenderMinor = maps:get(<<"drm_render_minor">>, Props, 0),
+                                Domain = maps:get(<<"domain">>, Props, 0),
+                                LocId = maps:get(<<"location_id">>, Props, 0),
+                                PhysId = resolve_kfd_phys_id(RenderMinor, Domain, LocId, Entry),
+                                FbVram = sum_kfd_fb_vram(NDir ++ "/mem_banks"),
+                                VramOpt =
+                                    case CpuCores =:= 0 andalso is_integer(FbVram) andalso FbVram > 0 of
+                                        true -> FbVram;
+                                        false -> undefined
+                                    end,
+                                Details0 = #{<<"kfd.node">> => list_to_integer(Entry)},
+                                Details1 = maybe_put(Details0, <<"kfd.accessible">>, KfdAcc),
+                                Details2 = maybe_put(Details1, <<"kfd.simd_count">>, opt_pos(Simd)),
+                                Details3 = maybe_put(Details2, <<"kfd.wave_front_size">>, opt_pos(WaveSize)),
+                                Details4 = maybe_put(Details3, <<"kfd.lds_size_kb">>, opt_pos(LdsKb)),
+                                Details5 =
+                                    case CpuCores > 0 of
+                                        true -> Details4#{<<"kfd.cpu_cores_count">> => CpuCores};
+                                        false -> Details4
+                                    end,
+                                Dev0 = #{
+                                    id => PhysId,
+                                    name => list_to_binary("kfd" ++ Entry),
+                                    vendor => <<"AMD">>,
+                                    family => <<"amdgpu">>,
+                                    bus => pci,
+                                    driver => <<"amdgpu">>,
+                                    phase => 1,
+                                    priority => 30,
+                                    state => ready,
+                                    details => Details5
+                                },
+                                Dev1 = maybe_put(Dev0, architecture, Arch),
+                                Dev2 = maybe_put(Dev1, compute_units, Cu),
+                                Dev3 = maybe_put(Dev2, max_freq_khz, scale_opt(opt_pos(MaxClk), 1000)),
+                                Dev4 = maybe_put(Dev3, vram_bytes, VramOpt),
+                                {[Dev4 | DAcc], WAcc}
+                        end;
+                    _ ->
+                        {DAcc, WAcc}
+                end
+        end
+    end).
+
+resolve_kfd_phys_id(RenderMinor, Domain, LocId, NodeEntry) ->
+    FromRender =
+        case RenderMinor > 0 of
+            true ->
+                RDir = "/sys/class/drm/renderD" ++ integer_to_list(RenderMinor) ++ "/device",
+                case resolve_sysfs_realpath(RDir) of
+                    {ok, Phys} -> list_to_binary(Phys);
+                    error -> undefined
+                end;
+            false ->
+                undefined
+        end,
+    case FromRender of
+        B when is_binary(B) ->
+            B;
+        undefined ->
+            case LocId > 0 of
+                true ->
+                    Bus = (LocId bsr 8) band 16#ff,
+                    Dev = (LocId bsr 3) band 16#1f,
+                    Fn = LocId band 16#7,
+                    Slot = lists:flatten(io_lib:format("~4.16.0b:~2.16.0b:~2.16.0b.~1.16.0b", [Domain band 16#ffff, Bus, Dev, Fn])),
+                    case resolve_sysfs_realpath("/sys/bus/pci/devices/" ++ Slot) of
+                        {ok, PciPhys} -> list_to_binary(PciPhys);
+                        error -> list_to_binary("kfd:" ++ NodeEntry)
+                    end;
+                false ->
+                    list_to_binary("kfd:" ++ NodeEntry)
+            end
+    end.
+
+sum_kfd_fb_vram(MemBanksDir) ->
+    Entries = [E || E <- list_dir_entries(MemBanksDir), all_digits(E)],
+    lists:foldl(
+        fun(E, Acc) ->
+            case prim_file:read_file(MemBanksDir ++ "/" ++ E ++ "/properties") of
+                {ok, Bin} ->
+                    Props = parse_kv_space(Bin),
+                    HeapType = maps:get(<<"heap_type">>, Props, -1),
+                    Size = maps:get(<<"size_in_bytes">>, Props, 0),
+                    case (HeapType =:= 1 orelse HeapType =:= 2) andalso Size > 0 of
+                        true -> Acc + Size;
+                        false -> Acc
+                    end;
+                _ ->
+                    Acc
+            end
+        end,
+        0,
+        Entries
+    ).
+
+parse_kv_space(Bin) ->
+    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    lists:foldl(
+        fun(Line, Acc) ->
+            case string:tokens(binary_to_list(Line), " \t") of
+                [K, VStr | _] ->
+                    try list_to_integer(VStr) of
+                        N -> Acc#{list_to_binary(K) => N}
+                    catch
+                        _:_ -> Acc
+                    end;
+                _ ->
+                    Acc
+            end
+        end,
+        #{},
+        Lines
+    ).
+
+%% ---------------- Probe 3: Arm mali_kbase, Qualcomm adreno/kgsl, NVIDIA nvgpu ----------------
+
+probe_mali_kbase() ->
+    list_dir_fold("/sys/class/misc", <<"misc_mali">>, fun(Entry, {DAcc, WAcc}) ->
+        case is_mali_misc_name(Entry) of
+            false ->
+                {DAcc, WAcc};
+            true ->
+                CDir = "/sys/class/misc/" ++ Entry,
+                case resolve_class_phys_dir(CDir) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        {DevAccess, WNew} = check_dev_node("/dev/" ++ Entry),
+                        DfMap = read_devfreq(PhysDir),
+                        GpuInfoBin = read_trimmed(PhysDir ++ "/gpuinfo"),
+                        {ModelOpt, CoresOpt} =
+                            case GpuInfoBin of
+                                undefined -> {undefined, undefined};
+                                B -> parse_mali_gpuinfo(B)
+                            end,
+                        Details0 = #{<<"linux.subsystem">> => <<"misc">>},
+                        Details1 = maybe_put_bin(Details0, <<"mali.gpuinfo">>, GpuInfoBin),
+                        Details2 = maybe_put_bin(Details1, <<"acpi.hid">>, read_trimmed(PhysDir ++ "/firmware_node/hid")),
+                        Details3 = maybe_put_bin(Details2, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        Details4 = maybe_put_bin(Details3, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+                        Dev0 = maps:merge(DfMap, #{
+                            id => list_to_binary(PhysDir),
+                            name => list_to_binary(Entry),
+                            vendor => <<"Arm">>,
+                            family => <<"mali">>,
+                            kind => integrated,
+                            bus => soc,
+                            memory_model => unified,
+                            phase => 1,
+                            priority => 20,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details4
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, model, ModelOpt),
+                        Dev3 = maybe_put(Dev2, compute_units, CoresOpt),
+                        Dev4 = maybe_put(Dev3, driver, Drv),
+                        Dev5 = maybe_put(Dev4, driver_version, DrvVer),
+                        Dev6 = maybe_put(Dev5, numa_node, read_numa_node(PhysDir)),
+                        {[Dev6 | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
+is_mali_misc_name("mali" ++ Rest) when Rest =/= "" -> all_digits(Rest);
+is_mali_misc_name(_) -> false.
+
+-spec parse_mali_gpuinfo(binary()) -> {binary() | undefined, pos_integer() | undefined}.
+parse_mali_gpuinfo(Bin) when is_binary(Bin) ->
+    Toks = string:tokens(binary_to_list(Bin), " \t\r\n"),
+    Model =
+        case Toks of
+            [First | _] when First =/= "" -> list_to_binary(First);
+            _ -> undefined
+        end,
+    Cores = find_mali_cores(Toks),
+    {Model, Cores}.
+
+find_mali_cores([NumStr, "cores" | _]) -> safe_pos_int(NumStr);
+find_mali_cores([NumStr, "core" | _]) -> safe_pos_int(NumStr);
+find_mali_cores([_ | Rest]) -> find_mali_cores(Rest);
+find_mali_cores([]) -> undefined.
+
+probe_adreno_and_kgsl(MsmRenderName) ->
+    {D1, W1, C1} = probe_platform_adreno(MsmRenderName),
+    {D2, W2, C2} = probe_kgsl(),
+    {D1 ++ D2, W1 ++ W2, C1 andalso C2}.
+
+probe_platform_adreno(MsmRenderName) ->
+    Dir = "/sys/bus/platform/drivers/adreno",
+    list_dir_fold(Dir, <<"adreno">>, fun(Entry, {DAcc, WAcc}) ->
+        EntryPath = Dir ++ "/" ++ Entry,
+        case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                case resolve_sysfs_realpath(EntryPath) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        DfMap = read_devfreq(PhysDir),
+                        {DevAccess, WNew, DrmDet} =
+                            case MsmRenderName of
+                                undefined ->
+                                    {#{}, [], #{}};
+                                RN ->
+                                    NodePath = "/dev/dri/" ++ RN,
+                                    {DA, WN} = check_dev_node(NodePath),
+                                    Key = case lists:prefix("renderD", RN) of true -> <<"drm.render_node">>; false -> <<"drm.card_node">> end,
+                                    {DA, WN, #{Key => list_to_binary(NodePath)}}
+                            end,
+                        Details0 = maps:merge(#{<<"linux.subsystem">> => <<"platform">>}, DrmDet),
+                        Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        Details2 = maybe_put_bin(Details1, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+                        Dev0 = maps:merge(DfMap, #{
+                            id => list_to_binary(PhysDir),
+                            name => list_to_binary(case MsmRenderName of undefined -> Entry; R -> R end),
+                            vendor => <<"Qualcomm">>,
+                            family => <<"adreno">>,
+                            kind => integrated,
+                            bus => soc,
+                            memory_model => unified,
+                            phase => 1,
+                            priority => 20,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details2
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, driver, Drv),
+                        Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                        Dev4 = maybe_put(Dev3, numa_node, read_numa_node(PhysDir)),
+                        {[Dev4 | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
+probe_kgsl() ->
+    list_dir_fold("/sys/class/kgsl", <<"kgsl">>, fun(Entry, {DAcc, WAcc}) ->
+        case lists:prefix("kgsl-3d", Entry) of
+            false ->
+                {DAcc, WAcc};
+            true ->
+                CDir = "/sys/class/kgsl/" ++ Entry,
+                case resolve_class_phys_dir(CDir) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        {DevAccess, WNew} = check_dev_node("/dev/" ++ Entry),
+                        Df0 = read_devfreq(PhysDir),
+                        Df1 =
+                            case maps:is_key(max_freq_khz, Df0) of
+                                true -> Df0;
+                                false ->
+                                    case read_pos_dec_int(CDir ++ "/max_gpuclk") of
+                                        Hz when is_integer(Hz), Hz >= 1000000 -> Df0#{max_freq_khz => Hz div 1000};
+                                        _ -> Df0
+                                    end
+                            end,
+                        ModelOpt = read_trimmed(CDir ++ "/gpu_model"),
+                        Details0 = #{<<"linux.subsystem">> => <<"kgsl">>},
+                        Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        Dev0 = maps:merge(Df1, #{
+                            id => list_to_binary(PhysDir),
+                            name => list_to_binary(Entry),
+                            vendor => <<"Qualcomm">>,
+                            family => <<"adreno">>,
+                            kind => integrated,
+                            bus => soc,
+                            memory_model => unified,
+                            phase => 1,
+                            priority => 20,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details1
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, model, ModelOpt),
+                        Dev3 = maybe_put(Dev2, driver, first_defined([Drv, <<"kgsl">>])),
+                        Dev4 = maybe_put(Dev3, driver_version, DrvVer),
+                        Dev5 = maybe_put(Dev4, numa_node, read_numa_node(PhysDir)),
+                        {[Dev5 | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
+probe_nvgpu() ->
+    Dir = "/sys/bus/platform/drivers/nvgpu",
+    list_dir_fold(Dir, <<"nvgpu">>, fun(Entry, {DAcc, WAcc}) ->
+        EntryPath = Dir ++ "/" ++ Entry,
+        case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                case resolve_sysfs_realpath(EntryPath) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        DfMap = read_devfreq(PhysDir),
+                        {DevAccess, WNew} = check_nvgpu_dev_node(),
+                        Details0 = #{<<"linux.subsystem">> => <<"platform">>},
+                        Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        Details2 = maybe_put_bin(Details1, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+                        Dev0 = maps:merge(DfMap, #{
+                            id => list_to_binary(PhysDir),
+                            name => <<"nvhost-gpu">>,
+                            vendor => <<"NVIDIA">>,
+                            family => <<"nvidia">>,
+                            kind => integrated,
+                            bus => soc,
+                            memory_model => unified,
+                            phase => 1,
+                            priority => 20,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details2
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, driver, first_defined([Drv, <<"nvgpu">>])),
+                        Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                        Dev4 = maybe_put(Dev3, numa_node, read_numa_node(PhysDir)),
+                        {[Dev4 | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
+check_nvgpu_dev_node() ->
+    case file:read_link_info("/dev/nvhost-gpu", [raw]) of
+        {ok, _} ->
+            check_dev_node("/dev/nvhost-gpu");
+        {error, _} ->
+            case file:read_link_info("/dev/nvgpu/igpu0/ctrl", [raw]) of
+                {ok, _} -> check_dev_node("/dev/nvgpu/igpu0/ctrl");
+                {error, _} -> check_dev_node("/dev/nvhost-gpu")
+            end
+    end.
+
+%% ---------------- Probe 4: NVIDIA /proc/driver/nvidia ----------------
+
+probe_nvidia_proc() ->
+    {DrvVer, OpenMod} =
+        case prim_file:read_file("/proc/driver/nvidia/version") of
+            {ok, VBin} -> parse_nvidia_version(VBin);
+            _ -> {undefined, undefined}
+        end,
+    UvmAcc =
+        case file:read_link_info("/dev/nvidia-uvm", [raw]) of
+            {ok, _} -> is_dev_rw("/dev/nvidia-uvm");
+            _ -> undefined
+        end,
+    GpusDir = "/proc/driver/nvidia/gpus",
+    list_dir_fold(GpusDir, <<"nvidia_proc">>, fun(SlotEntry, {DAcc, WAcc}) ->
+        GDir = GpusDir ++ "/" ++ SlotEntry,
+        case prim_file:read_file(GDir ++ "/information") of
+            {ok, InfoBin} ->
+                Info = parse_nvidia_information(InfoBin),
+                SlotBin = maps:get(slot, Info, list_to_binary(SlotEntry)),
+                SlotStr = binary_to_list(SlotBin),
+                {PhysId, PciMap, Numa, Groups} =
+                    case resolve_sysfs_realpath("/sys/bus/pci/devices/" ++ SlotStr) of
+                        {ok, PhysDir} ->
+                            {PM, Nm} = read_pci_info(PhysDir),
+                            {list_to_binary(PhysDir), PM, Nm, read_iommu_groups(PhysDir)};
+                        error ->
+                            {<<"nvidia:", SlotBin/binary>>, #{slot => SlotBin}, undefined, []}
+                    end,
+                Minor = maps:get(device_minor, Info, undefined),
+                NameBin =
+                    case Minor of
+                        M when is_integer(M), M >= 0 -> list_to_binary("nvidia" ++ integer_to_list(M));
+                        _ -> SlotBin
+                    end,
+                {DevAccess, WNew} = check_nvidia_dev_node(Minor),
+                RtD3 =
+                    case prim_file:read_file(GDir ++ "/power") of
+                        {ok, PBin} -> parse_nvidia_power_d3(PBin);
+                        _ -> undefined
+                    end,
+                MigActive = count_nvidia_mig_instances(Minor),
+                State =
+                    case maps:get(excluded, Info, false) of
+                        true -> offline;
+                        false -> ready
+                    end,
+                Details0 = #{<<"linux.subsystem">> => <<"proc_nvidia">>},
+                Details1 = maybe_put(Details0, <<"nvidia.open_kernel_module">>, OpenMod),
+                Details2 = maybe_put_bin(Details1, <<"nvidia.vbios_version">>, maps:get(vbios, Info, undefined)),
+                Details3 = maybe_put_bin(Details2, <<"nvidia.bus_type">>, maps:get(bus_type, Info, undefined)),
+                Details4 = maybe_put_bin(Details3, <<"nvidia.dma_size">>, maps:get(dma_size, Info, undefined)),
+                Details5 = maybe_put_bin(Details4, <<"nvidia.firmware_version">>, maps:get(firmware, Info, undefined)),
+                Details6 = maybe_put_bin(Details5, <<"nvidia.runtime_d3_status">>, RtD3),
+                Details7 = maybe_put(Details6, <<"nvidia.uvm_accessible">>, UvmAcc),
+                Details8 =
+                    case MigActive > 0 of
+                        true -> Details7#{<<"nvidia.mig_active_instances">> => MigActive};
+                        false -> Details7
+                    end,
+                Dev0 = #{
+                    id => PhysId,
+                    name => NameBin,
+                    vendor => <<"NVIDIA">>,
+                    family => <<"nvidia">>,
+                    kind => discrete,
+                    bus => pci,
+                    memory_model => dedicated,
+                    driver => <<"nvidia">>,
+                    phase => 1,
+                    priority => 10,
+                    state => State,
+                    iommu_groups => Groups,
+                    pci => PciMap,
+                    details => Details8
+                },
+                Dev1 = maps:merge(Dev0, DevAccess),
+                Dev2 = maybe_put(Dev1, model, maps:get(model, Info, undefined)),
+                Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                Dev4 = maybe_put(Dev3, numa_node, Numa),
+                {[Dev4 | DAcc], WNew ++ WAcc};
+            _ ->
+                {DAcc, WAcc}
+        end
+    end).
+
+check_nvidia_dev_node(Minor) when is_integer(Minor), Minor >= 0 ->
+    DevPath = "/dev/nvidia" ++ integer_to_list(Minor),
+    case file:read_link_info(DevPath, [raw]) of
+        {ok, _} ->
+            DevRw = is_dev_rw(DevPath),
+            {CtlRw, CtlWarn} =
+                case file:read_link_info("/dev/nvidiactl", [raw]) of
+                    {ok, _} -> {is_dev_rw("/dev/nvidiactl"), []};
+                    {error, _} -> {false, [<<"missing_device_node:/dev/nvidiactl">>]}
+                end,
+            {#{device_path => list_to_binary(DevPath), accessible => DevRw andalso CtlRw}, CtlWarn};
+        {error, _} ->
+            {#{}, [list_to_binary("missing_device_node:" ++ DevPath)]}
+    end;
+check_nvidia_dev_node(_) ->
+    {#{}, []}.
+
+count_nvidia_mig_instances(Minor) when is_integer(Minor), Minor >= 0 ->
+    MigDir = "/proc/driver/nvidia/capabilities/gpu" ++ integer_to_list(Minor) ++ "/mig",
+    length([E || E <- list_dir_entries(MigDir), lists:prefix("gi", E)]);
+count_nvidia_mig_instances(_) ->
+    0.
+
+-spec parse_nvidia_version(binary()) -> {binary() | undefined, boolean()}.
+parse_nvidia_version(Bin) when is_binary(Bin) ->
+    OpenMod = binary:match(Bin, <<"Open Kernel Module">>) =/= nomatch,
+    Line1 =
+        case binary:split(Bin, [<<"\r\n">>, <<"\n">>]) of
+            [First | _] -> binary_to_list(First);
+            _ -> ""
+        end,
+    Toks = string:tokens(Line1, " \t"),
+    Ver = find_dotted_version(Toks),
+    {Ver, OpenMod}.
+
+find_dotted_version([]) ->
+    undefined;
+find_dotted_version([Tok | Rest]) ->
+    case is_dotted_version(Tok) of
+        true -> list_to_binary(Tok);
+        false -> find_dotted_version(Rest)
+    end.
+
+is_dotted_version([C | _] = Tok) when C >= $0, C =< $9 ->
+    Last = lists:last(Tok),
+    Last >= $0 andalso Last =< $9 andalso
+        lists:member($., Tok) andalso
+        lists:all(fun(Ch) -> (Ch >= $0 andalso Ch =< $9) orelse Ch =:= $. end, Tok);
+is_dotted_version(_) ->
+    false.
+
+%% Parses /proc/driver/nvidia/gpus/<slot>/information; explicitly drops GPU UUID (PII).
+-spec parse_nvidia_information(binary()) -> map().
+parse_nvidia_information(Bin) when is_binary(Bin) ->
+    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    lists:foldl(
+        fun(Line, Acc) ->
+            case binary:split(Line, <<":">>) of
+                [RawK, RawV] ->
+                    K = string:trim(binary_to_list(RawK)),
+                    V = string:trim(binary_to_list(RawV)),
+                    apply_nvidia_info_field(K, V, Acc);
+                _ ->
+                    Acc
+            end
+        end,
+        #{},
+        Lines
+    ).
+
+apply_nvidia_info_field("GPU UUID", _V, Acc) ->
+    Acc;
+apply_nvidia_info_field(_K, "", Acc) ->
+    Acc;
+apply_nvidia_info_field("Model", V, Acc) ->
+    Acc#{model => list_to_binary(V)};
+apply_nvidia_info_field("Video BIOS", V, Acc) ->
+    Acc#{vbios => list_to_binary(V)};
+apply_nvidia_info_field("Bus Type", V, Acc) ->
+    Acc#{bus_type => list_to_binary(V)};
+apply_nvidia_info_field("DMA Size", V, Acc) ->
+    Acc#{dma_size => list_to_binary(V)};
+apply_nvidia_info_field("Bus Location", V, Acc) ->
+    Acc#{slot => list_to_binary(V)};
+apply_nvidia_info_field("GPU Firmware", V, Acc) ->
+    Acc#{firmware => list_to_binary(V)};
+apply_nvidia_info_field("Device Minor", V, Acc) ->
+    case safe_non_neg_int(V) of
+        N when is_integer(N) -> Acc#{device_minor => N};
+        _ -> Acc
+    end;
+apply_nvidia_info_field("GPU Excluded", V, Acc) ->
+    Acc#{excluded => string:lowercase(V) =:= "yes"};
+apply_nvidia_info_field(_, _, Acc) ->
+    Acc.
+
+parse_nvidia_power_d3(Bin) ->
+    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    find_nvidia_power_key(Lines, <<"Runtime D3 status">>).
+
+find_nvidia_power_key([], _Key) ->
+    undefined;
+find_nvidia_power_key([Line | Rest], Key) ->
+    case binary:split(Line, <<":">>) of
+        [RawK, RawV] ->
+            case list_to_binary(string:trim(binary_to_list(RawK))) of
+                Key ->
+                    case string:trim(binary_to_list(RawV)) of
+                        "" -> undefined;
+                        V -> list_to_binary(V)
+                    end;
+                _ ->
+                    find_nvidia_power_key(Rest, Key)
+            end;
+        _ ->
+            find_nvidia_power_key(Rest, Key)
+    end.
+
+%% ---------------- Probe 5: PCI GPU Fallback (VFIO, Unbound, Headless) ----------------
+
+probe_pci_gpus() ->
+    list_dir_fold("/sys/bus/pci/devices", <<"pci">>, fun(Slot, {DAcc, WAcc}) ->
+        PDir = "/sys/bus/pci/devices/" ++ Slot,
+        case {read_hex_u16(PDir ++ "/vendor"), read_hex_u32(PDir ++ "/class")} of
+            {Vid, PClass} when is_integer(Vid), is_integer(PClass) ->
+                BaseSub = (PClass bsr 8) band 16#ffff,
+                IsGpuClass = BaseSub =:= 16#0300 orelse BaseSub =:= 16#0302 orelse BaseSub =:= 16#0380,
+                case IsGpuClass andalso is_known_physical_gpu_pci_vendor(Vid) of
+                    false ->
+                        {DAcc, WAcc};
+                    true ->
+                        case resolve_sysfs_realpath(PDir) of
+                            error ->
+                                {DAcc, WAcc};
+                            {ok, PhysDir} ->
+                                {PciMap, Numa} = read_pci_info(PhysDir),
+                                {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                                State =
+                                    case Drv of
+                                        <<"vfio-pci">> -> passthrough;
+                                        <<"pci-stub">> -> passthrough;
+                                        undefined -> unbound;
+                                        _ -> ready
+                                    end,
+                                RtStatus = read_trimmed(PhysDir ++ "/power/runtime_status"),
+                                Details0 = #{<<"linux.subsystem">> => <<"pci">>},
+                                Details1 = maybe_put_bin(Details0, <<"linux.power_runtime_status">>, RtStatus),
+                                Dev0 = #{
+                                    id => list_to_binary(PhysDir),
+                                    name => list_to_binary(Slot),
+                                    bus => pci,
+                                    phase => 2,
+                                    priority => 40,
+                                    state => State,
+                                    pci => PciMap,
+                                    iommu_groups => read_iommu_groups(PhysDir),
+                                    details => Details1
+                                },
+                                Dev1 = maybe_put(Dev0, driver, Drv),
+                                Dev2 = maybe_put(Dev1, driver_version, DrvVer),
+                                Dev3 = maybe_put(Dev2, numa_node, Numa),
+                                {[Dev3 | DAcc], WAcc}
+                        end
+                end;
+            _ ->
+                {DAcc, WAcc}
+        end
+    end).
+
+is_known_physical_gpu_pci_vendor(16#10de) -> true;
+is_known_physical_gpu_pci_vendor(16#1002) -> true;
+is_known_physical_gpu_pci_vendor(16#8086) -> true;
+is_known_physical_gpu_pci_vendor(_) -> false.
+
+%% ---------------- Shared Sysfs / Path / Parsing Helpers ----------------
+
+is_dev_rw(Path) ->
+    case file:read_file_info(Path, [raw]) of
+        {ok, #file_info{access = read_write}} -> true;
+        _ -> false
+    end.
+
+check_dev_node(Path) ->
+    case file:read_link_info(Path, [raw]) of
+        {ok, _} ->
+            {#{device_path => list_to_binary(Path), accessible => is_dev_rw(Path)}, []};
+        {error, _} ->
+            {#{}, [list_to_binary("missing_device_node:" ++ Path)]}
+    end.
+
+resolve_class_phys_dir(ClassDir) ->
+    case resolve_sysfs_realpath(ClassDir ++ "/device") of
+        {ok, _} = Ok -> Ok;
+        error -> resolve_sysfs_realpath(ClassDir)
+    end.
+
+-spec resolve_sysfs_realpath(string()) -> {ok, string()} | error.
+resolve_sysfs_realpath(Path) ->
+    case resolve_realpath(Path) of
+        {ok, "/sys/" ++ _ = Resolved} -> {ok, Resolved};
+        _ -> error
+    end.
+
+is_sysfs_device_symlink(Path) ->
+    case file:read_link_info(Path, [raw]) of
+        {ok, #file_info{type = symlink}} -> true;
+        _ -> false
+    end.
+
+-spec resolve_realpath(string()) -> {ok, string()} | error.
+resolve_realpath(Path) ->
+    Parts = [P || P <- filename:split(Path), P =/= "/", P =/= "."],
+    resolve_components("/", Parts, 32).
+
+resolve_components(Acc, [], _Depth) ->
+    case file:read_link_info(Acc, [raw]) of
+        {ok, _} -> {ok, Acc};
+        _ -> error
+    end;
+resolve_components(_Acc, _Rest, 0) ->
+    error;
+resolve_components(Acc, [".." | Rest], Depth) ->
+    resolve_components(filename:dirname(Acc), Rest, Depth);
+resolve_components(Acc, [Part | Rest], Depth) ->
+    Candidate = filename:join(Acc, Part),
+    case file:read_link_info(Candidate, [raw]) of
+        {error, _} ->
+            error;
+        {ok, #file_info{type = symlink}} ->
+            case file:read_link(Candidate) of
+                {ok, Target} ->
+                    TargetParts = [P || P <- filename:split(Target), P =/= "/", P =/= "."],
+                    case Target of
+                        [$/ | _] -> resolve_components("/", TargetParts ++ Rest, Depth - 1);
+                        _ -> resolve_components(Acc, TargetParts ++ Rest, Depth - 1)
+                    end;
+                _ ->
+                    error
+            end;
+        {ok, _} ->
+            resolve_components(Candidate, Rest, Depth)
+    end.
+
+maybe_pci_attrs(PhysDir) ->
+    case read_link_basename(PhysDir ++ "/subsystem") of
+        "pci" ->
+            {PciMap, Numa} = read_pci_info(PhysDir),
+            {pci, PciMap, Numa};
+        "platform" ->
+            {soc, undefined, read_numa_node(PhysDir)};
+        _ ->
+            {unknown, undefined, read_numa_node(PhysDir)}
+    end.
+
+read_pci_info(PciDir) ->
+    Slot =
+        case read_uevent_field(PciDir, <<"PCI_SLOT_NAME=">>) of
+            undefined -> list_to_binary(filename:basename(PciDir));
+            S -> S
+        end,
+    Pci0 = #{slot => Slot},
+    Pci1 = maybe_put(Pci0, vendor_id, read_hex_u16(PciDir ++ "/vendor")),
+    Pci2 = maybe_put(Pci1, device_id, read_hex_u16(PciDir ++ "/device")),
+    Pci3 = maybe_put(Pci2, subsystem_vendor_id, read_hex_u16(PciDir ++ "/subsystem_vendor")),
+    Pci4 = maybe_put(Pci3, subsystem_device_id, read_hex_u16(PciDir ++ "/subsystem_device")),
+    Pci5 = maybe_put(Pci4, revision, read_hex_u32(PciDir ++ "/revision")),
+    Pci6 = maybe_put(Pci5, pci_class, read_hex_u32(PciDir ++ "/class")),
+    Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed(PciDir ++ "/current_link_speed")),
+    Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
+    Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed(PciDir ++ "/max_link_speed")),
+    Pci10 = maybe_put(Pci9, max_link_width, read_pci_link_width(PciDir ++ "/max_link_width")),
+    {Pci10, read_numa_node(PciDir)}.
+
+read_pci_link_width(Path) ->
+    case read_dec_int(Path) of
+        N when is_integer(N), N >= 1, N =< 32 -> N;
+        _ -> undefined
+    end.
+
+read_numa_node(Dir) ->
+    case read_dec_int(Dir ++ "/numa_node") of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> undefined
+    end.
+
+read_driver_and_version(PhysDir) ->
+    case read_link_basename(PhysDir ++ "/driver") of
+        undefined ->
+            {undefined, undefined};
+        Drv ->
+            Ver = read_trimmed(PhysDir ++ "/driver/module/version"),
+            {list_to_binary(Drv), Ver}
+    end.
+
+read_module_name(PhysDir) ->
+    case read_link_basename(PhysDir ++ "/driver/module") of
+        undefined -> undefined;
+        Mod -> list_to_binary(Mod)
+    end.
+
+read_iommu_groups(PhysDir) ->
+    case read_link_basename(PhysDir ++ "/iommu_group") of
+        undefined ->
+            [];
+        Base ->
+            try list_to_integer(Base) of
+                N when N >= 0 -> [N];
+                _ -> []
+            catch
+                _:_ -> []
+            end
+    end.
+
+read_devfreq(PhysDir) ->
+    DfRoot = PhysDir ++ "/devfreq",
+    case lists:sort([E || E <- list_dir_entries(DfRoot), hd(E) =/= $.]) of
+        [] ->
+            #{};
+        [First | _] ->
+            DfDir = DfRoot ++ "/" ++ First,
+            M0 =
+                case read_trimmed(DfDir ++ "/available_frequencies") of
+                    undefined ->
+                        #{};
+                    Bin ->
+                        Vals = lists:filtermap(
+                            fun(Tok) ->
+                                case safe_pos_int(Tok) of
+                                    Hz when is_integer(Hz), Hz >= 1000000, Hz =< 100000000000 -> {true, Hz};
+                                    _ -> false
+                                end
+                            end,
+                            string:tokens(binary_to_list(Bin), " \t\n\r")
+                        ),
+                        case Vals of
+                            [] -> #{};
+                            _ -> #{min_freq_khz => lists:min(Vals) div 1000, max_freq_khz => lists:max(Vals) div 1000}
+                        end
+                end,
+            M1 =
+                case maps:is_key(min_freq_khz, M0) of
+                    true -> M0;
+                    false -> maybe_put_hz_khz(M0, min_freq_khz, read_pos_dec_int(DfDir ++ "/min_freq"))
+                end,
+            M2 =
+                case maps:is_key(max_freq_khz, M1) of
+                    true -> M1;
+                    false -> maybe_put_hz_khz(M1, max_freq_khz, read_pos_dec_int(DfDir ++ "/max_freq"))
+                end,
+            maybe_put_hz_khz(M2, cur_freq_khz, read_pos_dec_int(DfDir ++ "/cur_freq"))
+    end.
+
+maybe_put_hz_khz(Map, Key, Hz) when is_integer(Hz), Hz >= 1000000, Hz =< 100000000000 ->
+    Map#{Key => Hz div 1000};
+maybe_put_hz_khz(Map, _Key, _) ->
+    Map.
+
+read_dt_compatible(PhysDir) ->
+    case prim_file:read_file(PhysDir ++ "/of_node/compatible") of
+        {ok, Bin} when byte_size(Bin) > 0 ->
+            case binary:split(Bin, <<0>>) of
+                [First | _] when byte_size(First) > 0 -> First;
+                _ -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+read_uevent_field(Dir, Prefix) ->
+    case prim_file:read_file(Dir ++ "/uevent") of
+        {ok, Bin} ->
+            PLen = byte_size(Prefix),
+            Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+            find_prefixed_line(Lines, Prefix, PLen);
+        _ ->
+            undefined
+    end.
+
+find_prefixed_line([], _Prefix, _PLen) ->
+    undefined;
+find_prefixed_line([Line | Rest], Prefix, PLen) ->
+    case byte_size(Line) > PLen andalso binary:part(Line, 0, PLen) =:= Prefix of
+        true -> binary:part(Line, PLen, byte_size(Line) - PLen);
+        false -> find_prefixed_line(Rest, Prefix, PLen)
+    end.
+
+read_link_basename(Path) ->
+    case file:read_link(Path) of
+        {ok, Target} when Target =/= "" -> filename:basename(Target);
+        _ -> undefined
+    end.
+
+list_dir_entries(Dir) ->
+    case prim_file:list_dir(Dir) of
+        {ok, Entries} -> [E || E <- Entries, E =/= ".", E =/= ".."];
+        _ -> []
+    end.
+
+list_dir_fold(Dir, Label, Fun) ->
+    case prim_file:list_dir(Dir) of
+        {ok, Entries} ->
+            Filtered = lists:sort([E || E <- Entries, E =/= ".", E =/= ".."]),
+            {Devs, Warnings} = lists:foldl(Fun, {[], []}, Filtered),
+            {Devs, Warnings, true};
+        {error, enoent} ->
+            {[], [], true};
+        {error, enotdir} ->
+            {[], [], true};
+        {error, _Reason} ->
+            {[], [<<"sysfs_dir_unreadable:", Label/binary>>], false}
+    end.
+
+read_trimmed(Path) ->
+    case prim_file:read_file(Path) of
+        {ok, Bin} ->
+            S = string:trim(binary_to_list(Bin), both, " \t\r\n\0"),
+            case S of
+                "" -> undefined;
+                _ -> list_to_binary(S)
+            end;
+        _ ->
+            undefined
+    end.
+
+read_hex_u16(Path) ->
+    case read_hex_u32(Path) of
+        N when is_integer(N) -> N band 16#ffff;
+        _ -> undefined
+    end.
+
+read_hex_u32(Path) ->
+    case read_trimmed(Path) of
+        undefined ->
+            undefined;
+        Bin ->
+            S0 = string:lowercase(binary_to_list(Bin)),
+            S =
+                case S0 of
+                    "0x" ++ Rest -> Rest;
+                    _ -> S0
+                end,
+            try list_to_integer(S, 16) of
+                N when N >= 0 -> N;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end
+    end.
+
+read_dec_int(Path) ->
+    case read_trimmed(Path) of
+        undefined ->
+            undefined;
+        Bin ->
+            try list_to_integer(binary_to_list(Bin)) of
+                N -> N
+            catch
+                _:_ -> undefined
+            end
+    end.
+
+read_pos_dec_int(Path) ->
+    case read_dec_int(Path) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> undefined
+    end.
+
+safe_pos_int(Str) ->
+    try list_to_integer(Str) of
+        N when N > 0 -> N;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+safe_non_neg_int(Str) ->
+    try list_to_integer(Str) of
+        N when N >= 0 -> N;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+opt_dri_path(undefined) -> undefined;
+opt_dri_path(Name) -> list_to_binary("/dev/dri/" ++ Name).
+
+opt_pos(N) when is_integer(N), N > 0 -> N;
+opt_pos(_) -> undefined.
+
+scale_opt(N, Factor) when is_integer(N), N > 0 -> N * Factor;
+scale_opt(_, _) -> undefined.
+
+all_digits([_ | _] = S) ->
+    lists:all(fun(C) -> C >= $0 andalso C =< $9 end, S);
+all_digits(_) ->
+    false.
+
+ends_with(Str, Suffix) ->
+    SLen = length(Str),
+    SuLen = length(Suffix),
+    SLen >= SuLen andalso lists:nthtail(SLen - SuLen, Str) =:= Suffix.
+
+first_defined([]) -> undefined;
+first_defined([undefined | Rest]) -> first_defined(Rest);
+first_defined([V | _]) -> V.
+
+maybe_put(Map, _K, undefined) -> Map;
+maybe_put(Map, K, V) -> Map#{K => V}.
+
+maybe_put_bin(Map, _K, undefined) -> Map;
+maybe_put_bin(Map, _K, <<>>) -> Map;
+maybe_put_bin(Map, K, V) when is_binary(V) -> Map#{K => V}.

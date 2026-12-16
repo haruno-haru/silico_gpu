@@ -1,0 +1,178 @@
+# silico_gpu
+
+Read-only, non-intrusive GPU discovery, memory model, compute/graphics roles,
+PCIe geometry, device permissions, and capabilities introspection for Erlang,
+Elixir, and Gleam.
+
+Ships as a single zero-dependency Hex package (`mix`, `rebar3`, `gleam`) with an
+optional C11 NIF and zero-dependency pure-Erlang OS probes for Linux and macOS.
+
+```elixir
+iex> {:ok, summary} = Silico.GPU.format_devices(); IO.puts(summary)
+Silico.GPU (macos/aarch64, method=nif, devices=1)
+  [0] sgx  Apple / agx (Apple A18 Pro)  kind=integrated  bus=soc  roles=compute,graphics  mem=unified  cu=5  freq=338-1470MHz  state=ready  driver=com.apple.AGXG17P 353.16
+:ok
+```
+
+<details>
+<summary>Show full snapshot output</summary>
+
+```elixir
+iex> Silico.GPU.probe()
+{:ok,
+ #Silico.GPU.Types.Snapshot<
+   vsn: 1,
+   probe: %Silico.GPU.Types.Probe{method: :nif, complete: true, warnings: []},
+   host: %Silico.GPU.Types.Host{
+     os: :macos,
+     arch: :aarch64,
+     kernel_release: "25.6.0"
+   },
+   devices: [
+     %Silico.GPU.Types.Device{
+       id: "IOService:/AppleARMPE/arm-io@10F00000/AppleH17PPlatformIO/sgx@70000000/AGXAcceleratorG17P",
+       name: "sgx",
+       vendor: "Apple",
+       family: "agx",
+       architecture: nil,
+       model: "Apple A18 Pro",
+       kind: :integrated,
+       bus: :soc,
+       roles: [:compute, :graphics],
+       driver: "com.apple.AGXG17P",
+       driver_version: "353.16",
+       state: :ready,
+       device_path: nil,
+       accessible: nil,
+       memory_model: :unified,
+       vram_bytes: nil,
+       compute_units: 5,
+       min_freq_khz: 338_000,
+       max_freq_khz: 1_470_000,
+       cur_freq_khz: nil,
+       numa_node: nil,
+       pci: nil,
+       iommu_groups: [],
+       details: %{
+         "dt.compatible" => "gpu,t8140",
+         "iokit.class" => "AGXAcceleratorG17P",
+         "iokit.gpu_gen" => 17,
+         "iokit.gpu_var" => "P",
+         "iokit.metal_plugin_class_name" => "AGXG17PDevice",
+         "iokit.metal_plugin_name" => "AGXMetalG17P",
+         "iokit.name_matched" => "gpu,t8140",
+         "iokit.num_gps" => 2,
+         "iokit.num_mgpus" => 1,
+         "pmgr.freq_source" => "perf-states"
+       }
+     }
+   ],
+   ...
+ >}
+```
+
+</details>
+
+## Quick Start
+
+### Elixir (`mix`)
+
+```elixir
+# mix.exs
+def deps do
+  [{:silico_gpu, "~> 0.1.0"}]
+end
+```
+
+```elixir
+{:ok, summary} = Silico.GPU.format_devices()            # probes live when no snapshot is passed
+IO.puts(summary)
+
+{:ok, snap} = Silico.GPU.probe()                        # always probes live (not cached internally)
+{:ok, devs} = Silico.GPU.devices(snap)                  # reuses snap; devices/0 or devices(opts) probes live
+{:ok, caps} = Silico.GPU.capabilities(snap)             # merges cleanly with Silico.CPU and Silico.NPU
+json = Jason.encode!(snap)                              # also supports Elixir 1.18+ JSON.encode!/1
+```
+
+### Erlang (`rebar3`)
+
+```erlang
+%% rebar.config
+{deps, [{silico_gpu, "0.1.0"}]}.
+```
+
+```erlang
+{ok, Summary} = silico_gpu:format_devices(),            %% probes live when no snapshot is passed
+io:format("~ts~n", [Summary]),
+
+{ok, Snap} = silico_gpu:probe(),                        %% always probes live (not cached internally)
+{ok, Devs} = silico_gpu:devices(Snap),                  %% reuses Snap; devices/0 or devices(Opts) probes live
+{ok, Caps} = silico_gpu:capabilities(Snap),
+Json       = iolist_to_binary(json:encode(Snap)).       %% OTP 27+ stdlib json
+```
+
+### Gleam (`gleam`)
+
+```toml
+# gleam.toml
+[dependencies]
+silico_gpu = ">= 0.1.0 and < 1.0.0"
+```
+
+```gleam
+import silico/gpu
+import silico/gpu/types.{PureErlang}
+
+pub fn inspect() {
+  let assert Ok(summary) = gpu.format_devices()         // probes live
+  let assert Ok(snap) = gpu.probe()                     // probes live (not cached internally)
+  let devs = snap.devices                               // reuse snap directly; gpu.devices() probes live
+  let assert Ok(caps) = gpu.capabilities()              // probes live
+  let assert Ok(pure) = gpu.probe_with(PureErlang)
+  #(summary, snap, devs, caps, pure)
+}
+```
+
+## What It Probes
+
+- **Multi-GPU discovery (`devices`)**: enumerates zero, one, or multiple heterogeneous GPUs on a single host, merging DRM, KFD, `/proc/driver/nvidia`, and PCI metadata into one deterministic record per physical GPU sorted by canonical `id`.
+- **Orthogonal classification (`vendor`, `family`, `kind`, `bus`, `roles`, `memory_model`)**:
+  - `family`: normalized slug (`"agx"`, `"nvidia"`, `"amdgpu"`, `"intel-gpu"`, `"mali"`, `"adreno"`, `"videocore"`, `"powervr"`, `"vivante"`, `"virtio-gpu"`, `"vmwgfx"`, `"paravirt-gpu"`).
+  - `kind`: `:integrated`, `:discrete`, `:virtual`, or `:unknown`.
+  - `roles`: hardware-derived list of `:compute` and/or `:graphics` (for example headless `0x030200` / `0x038000` datacenter accelerators report `[:compute]`, combined GPUs report `[:compute, :graphics]`, and legacy GLES2-only drivers report `[:graphics]`).
+  - `memory_model` and `vram_bytes`: distinguishes `:dedicated` VRAM from `:unified` SoC/APU memory; `vram_bytes` is populated only when the OS directly reports dedicated VRAM (never inferred from PCI BAR apertures and always `nil` for `:unified` GPUs).
+- **Hardware geometry & runtime permissions**: OS-reported `compute_units`, clock ranges (`min_freq_khz`, `max_freq_khz`, `cur_freq_khz`), `pci` attachment and link geometry, `numa_node`, `iommu_groups`, `driver` / `driver_version`, `state` (`:ready`, `:passthrough`, `:unbound`, `:offline`, `:unknown`), `device_path`, and read-only `accessible` checks.
+- **Open `details` & composable `capabilities`**: source-prefixed raw OS attributes (`drm.*`, `amdgpu.*`, `kfd.*`, `nvidia.*`, `xe.*`, `mali.*`, `iokit.*`, `pmgr.*`, `dt.*`, `acpi.*`, `linux.*`) with closed JSON-safe value types, plus `"gpu.*"` capabilities (`gpu.count`, `gpu.ready_count`, `gpu.accessible_count`, `gpu.vendors`, `gpu.families`, `gpu.kinds`, `gpu.buses`, `gpu.roles`, `gpu.drivers`, `gpu.has_unified_memory`, `gpu.has_dedicated_vram`, optional `gpu.dedicated_vram_bytes`, `gpu.probe_complete`) designed to merge cleanly with `silico_cpu` and `silico_npu`.
+
+## Live Probing, Zero-Wake, and Read-Only Scope
+
+- **Always live (no internal caching)**: eGPUs, VFIO bindings, container device cgroups, permissions, and DVFS frequencies can change at runtime. `silico_gpu` never caches snapshots internally; store and pass a `Snapshot` into `devices/1`, `capabilities/1`, or `format_devices/1` to reuse it without re-probing.
+- **Strictly read-only and zero-wake**: never `open()`s `/dev/*` device nodes, never initializes OpenGL, Vulkan, CUDA, ROCm, or Metal contexts, never loads vendor shared libraries (`libnvidia-ml.so` / `Metal.framework`) by default, and skips sysfs clock files that would wake runtime-suspended (`D3cold`) discrete GPUs.
+- **Privacy-preserving**: explicitly strips per-device hardware serials and NVIDIA `GPU UUID` strings.
+- **Strict GPU boundary**: excludes display-only KMS controllers, BMC/2D framebuffers (`simpledrm`, `ast`, `mgag200`, `bochs-drm`, `linlondp`, `rockchip-drm`, `vc4` without render node), and software rasterizers (`llvmpipe`, `lavapipe`).
+
+## Probe Methods and Disabling the NIF
+
+| Method | Behavior |
+| --- | --- |
+| `auto` (default) | Uses C11 NIF if loaded, otherwise `pure_erlang`; returns `{:error, :unsupported_os}` on unsupported OS targets. |
+| `nif` | Optional C11 NIF (`IOKit` on macOS; read-only `sysfs`/`procfs` + `lstat`/`access` on Linux). |
+| `pure_erlang` | No C code; reads Linux `sysfs`/`procfs` via `prim_file` or macOS `/usr/sbin/ioreg` in an isolated helper process. |
+
+NIF opt-out precedence (highest to lowest):
+
+1. `SILICO_GPU_NO_NIF` (`1`/`true`/`yes` disables; `0`/`false`/`no` enables, overriding config/target)
+2. `SILICO_GPU_PURE_ERLANG` (same tri-state override)
+3. `MIX_TARGET` or `REBAR_TARGET` containing `wasm`
+4. App config: `config :silico_gpu, nif: false` (Elixir `config.exs` / `runtime.exs`) or `[{silico_gpu, [{nif, false}]}]` (Erlang `sys.config`)
+5. Default: download a SHA-256 verified prebuilt NIF (for `mix` and `rebar3` on Linux glibc/musl and macOS `aarch64`/`x86_64`, no C compiler required), falling back to local C compilation and then `pure_erlang` if no C toolchain is available. Set `SILICO_GPU_BUILD_FROM_SOURCE=1` to skip prebuilt downloads, or `SILICO_GPU_REQUIRE_NIF=1` to fail the build if the NIF cannot be installed. `gleam build` does not invoke `Makefile` hooks, so pure-Gleam projects run on `pure_erlang` without native hooks by default.
+
+## Platform Support
+
+- **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`).
+- **Supported Linux discovery paths**: `/sys/class/drm` (`amdgpu`, `i915`, `xe`, `nouveau`, `nova`, `asahi`, `panthor`, `panfrost`, `lima`, `v3d`, `vc4`, `etnaviv`, `powervr`, `virtio-gpu`, `vmwgfx`, and generic render-capable platform GPUs), `/sys/class/kfd` (AMD KFD in-RAM topology), `/proc/driver/nvidia` (including container environments), Arm `mali_kbase` (`/dev/mali*`), Qualcomm `adreno`/`kgsl`, NVIDIA Jetson `nvgpu`, and PCI GPU discovery (`vfio-pci` passthrough and unbound physical GPUs).
+- **Supported macOS discovery paths**: pure `IOKit` `IOAccelerator` discovery (`AGXAccelerator*` with parent `sgx` DVFS clocks, `AMDRadeon*`, `Intel*`, `NVDA*`, and `AppleParavirtGPU`).
+
+## License
+
+Apache License 2.0 -- see [LICENSE](LICENSE).

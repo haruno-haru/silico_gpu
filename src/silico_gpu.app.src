@@ -1,0 +1,10 @@
+{application, silico_gpu, [
+    {description, "Read-only GPU discovery, memory model, compute/graphics roles, PCIe geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, [{"GitHub", "https://github.com/haruno-haru/silico_gpu"}]}
+]}.

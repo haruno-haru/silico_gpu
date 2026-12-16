@@ -1,0 +1,2068 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include <erl_nif.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
+/* ---------------- Term Helpers ---------------- */
+
+static ERL_NIF_TERM make_bin_len(ErlNifEnv *env, const char *s, size_t len) {
+    ERL_NIF_TERM term;
+    unsigned char *dst = enif_make_new_binary(env, len, &term);
+    if (dst && len > 0) {
+        memcpy(dst, s, len);
+    }
+    return term;
+}
+
+static ERL_NIF_TERM make_bin(ErlNifEnv *env, const char *s) {
+    return make_bin_len(env, s, strlen(s));
+}
+
+static void map_put(ErlNifEnv *env, ERL_NIF_TERM *map, const char *key, ERL_NIF_TERM val) {
+    ERL_NIF_TERM k = enif_make_atom(env, key);
+    ERL_NIF_TERM next;
+    if (enif_make_map_put(env, *map, k, val, &next)) {
+        *map = next;
+    }
+}
+
+static void map_put_bin_key(ErlNifEnv *env, ERL_NIF_TERM *map, const char *key, ERL_NIF_TERM val) {
+    ERL_NIF_TERM k = make_bin(env, key);
+    ERL_NIF_TERM next;
+    if (enif_make_map_put(env, *map, k, val, &next)) {
+        *map = next;
+    }
+}
+
+static ERL_NIF_TERM make_host_arch(ErlNifEnv *env) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return enif_make_atom(env, "aarch64");
+#elif defined(__x86_64__) || defined(_M_X64)
+    return enif_make_atom(env, "x86_64");
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return enif_make_atom(env, "riscv64");
+#elif defined(__riscv) && (__riscv_xlen == 32)
+    return enif_make_atom(env, "riscv32");
+#elif defined(__arm__)
+    return enif_make_atom(env, "arm");
+#elif defined(__i386__)
+    return enif_make_atom(env, "x86");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+static ERL_NIF_TERM make_host_os(ErlNifEnv *env) {
+#if defined(__APPLE__)
+    return enif_make_atom(env, "macos");
+#elif defined(__linux__)
+    return enif_make_atom(env, "linux");
+#elif defined(__FreeBSD__)
+    return enif_make_atom(env, "freebsd");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+static void add_kernel_release(ErlNifEnv *env, ERL_NIF_TERM *root) {
+    struct utsname uts;
+    if (uname(&uts) == 0 && uts.release[0] != '\0') {
+        map_put(env, root, "kernel_release", make_bin(env, uts.release));
+    }
+}
+
+/* ---------------- macOS Probe (Pure IOKit, Zero Metal Wake) ---------------- */
+
+#if defined(__APPLE__)
+
+static int cf_to_u64(CFTypeRef ref, uint64_t *out) {
+    if (!ref) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFNumberGetTypeID()) {
+        int64_t val = 0;
+        if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val)) {
+            return 0;
+        }
+        if (val >= 0) {
+            *out = (uint64_t)val;
+            return 1;
+        }
+        CFNumberType ntype = CFNumberGetType((CFNumberRef)ref);
+        if (ntype == kCFNumberSInt32Type || ntype == kCFNumberIntType) {
+            *out = (uint64_t)(uint32_t)(int32_t)val;
+            return 1;
+        }
+        if (ntype == kCFNumberSInt16Type || ntype == kCFNumberShortType) {
+            *out = (uint64_t)(uint16_t)(int16_t)val;
+            return 1;
+        }
+        if (ntype == kCFNumberSInt8Type || ntype == kCFNumberCharType) {
+            *out = (uint64_t)(uint8_t)(int8_t)val;
+            return 1;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p || len <= 0) return 0;
+        if (len == 1) {
+            *out = (uint64_t)p[0];
+            return 1;
+        }
+        if (len == 2) {
+            *out = (uint64_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            return 1;
+        }
+        if (len == 3) {
+            uint32_t v = (uint32_t)p[0]
+                | ((uint32_t)p[1] << 8)
+                | ((uint32_t)p[2] << 16);
+            *out = (uint64_t)v;
+            return 1;
+        }
+        if (len == 4) {
+            uint32_t v = (uint32_t)p[0]
+                | ((uint32_t)p[1] << 8)
+                | ((uint32_t)p[2] << 16)
+                | ((uint32_t)p[3] << 24);
+            *out = (uint64_t)v;
+            return 1;
+        }
+        if (len == 8) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+            *out = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cf_to_bool(CFTypeRef ref, int *out) {
+    if (!ref) return 0;
+    if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+        *out = CFBooleanGetValue((CFBooleanRef)ref) ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
+    if (!ref || cap == 0) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFStringGetTypeID()) {
+        if (CFStringGetCString((CFStringRef)ref, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+            return strlen(buf) > 0;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p || len <= 0) return 0;
+        size_t n = (size_t)len;
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, p, n);
+        buf[n] = '\0';
+        while (n > 0 && buf[n - 1] == '\0') n--;
+        return n > 0;
+    }
+    return 0;
+}
+
+/* Parse Apple Silicon sgx perf-states: one or more contiguous {u32 freq, u32 mv}
+ * sub-tables separated by <= 1 idle markers. Frequencies must share consistent
+ * Hz or kHz units (50 MHz..10 GHz), voltage levels (when not 0xffffffff) must
+ * be non-decreasing within each sub-table, and each sub-table's ending frequency
+ * must be >= its starting frequency (allowing interleaved nominal/boost pairs
+ * at adjacent voltage steps while rejecting descending clock-period tables). */
+static int parse_perf_states_data(CFTypeRef ref, uint64_t *out_min_khz, uint64_t *out_max_khz) {
+    if (!ref || CFGetTypeID(ref) != CFDataGetTypeID()) return 0;
+    CFIndex len = CFDataGetLength((CFDataRef)ref);
+    if (len < 8 || len > 8192 || (len % 8) != 0) return 0;
+    const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+    if (!p) return 0;
+
+    size_t entries = (size_t)len / 8;
+    int seen_any = 0;
+    int unit_hz = -1;
+    uint32_t prev_mv = 0;
+    uint32_t run_first_raw = 0;
+    uint32_t run_last_raw = 0;
+    uint64_t min_khz = 0;
+    uint64_t max_khz = 0;
+
+    for (size_t i = 0; i < entries; i++) {
+        const UInt8 *rec = p + i * 8;
+        uint32_t raw_val = (uint32_t)rec[0]
+            | ((uint32_t)rec[1] << 8)
+            | ((uint32_t)rec[2] << 16)
+            | ((uint32_t)rec[3] << 24);
+        uint32_t mv = (uint32_t)rec[4]
+            | ((uint32_t)rec[5] << 8)
+            | ((uint32_t)rec[6] << 16)
+            | ((uint32_t)rec[7] << 24);
+        if (raw_val <= 1u) {
+            if (run_first_raw > 0 && run_last_raw < run_first_raw) return 0;
+            prev_mv = 0;
+            run_first_raw = 0;
+            run_last_raw = 0;
+            continue;
+        }
+        int entry_unit = -1;
+        if (raw_val >= 50000000u) {
+            entry_unit = 1; /* Hz */
+        } else if (raw_val >= 50000u && raw_val <= 20000000u) {
+            entry_unit = 0; /* kHz */
+        } else {
+            return 0;
+        }
+        if (unit_hz < 0) {
+            unit_hz = entry_unit;
+        } else if (unit_hz != entry_unit) {
+            return 0;
+        }
+        if (mv != 0xffffffffu) {
+            if (prev_mv > 0 && mv < prev_mv) return 0;
+            prev_mv = mv;
+        }
+        if (run_first_raw == 0) run_first_raw = raw_val;
+        run_last_raw = raw_val;
+        uint64_t khz = unit_hz ? ((uint64_t)raw_val / 1000ULL) : (uint64_t)raw_val;
+        if (!seen_any || khz < min_khz) min_khz = khz;
+        if (!seen_any || khz > max_khz) max_khz = khz;
+        seen_any = 1;
+    }
+
+    if (run_first_raw > 0 && run_last_raw < run_first_raw) return 0;
+    if (!seen_any || min_khz == 0 || max_khz < min_khz) return 0;
+    *out_min_khz = min_khz;
+    *out_max_khz = max_khz;
+    return 1;
+}
+
+static int copy_iokit_service_path(io_registry_entry_t entry, ErlNifEnv *env, ERL_NIF_TERM *out_term) {
+    CFStringRef path_ref = IORegistryEntryCopyPath(entry, kIOServicePlane);
+    if (!path_ref) return 0;
+
+    CFIndex max_size = CFStringGetMaximumSizeForEncoding(
+        CFStringGetLength(path_ref), kCFStringEncodingUTF8
+    ) + 1;
+    if (max_size <= 1) {
+        CFRelease(path_ref);
+        return 0;
+    }
+    char *buf = (char *)enif_alloc((size_t)max_size);
+    if (!buf) {
+        CFRelease(path_ref);
+        return 0;
+    }
+    int ok = 0;
+    if (CFStringGetCString(path_ref, buf, max_size, kCFStringEncodingUTF8) && buf[0] != '\0') {
+        *out_term = make_bin(env, buf);
+        ok = 1;
+    }
+    enif_free(buf);
+    CFRelease(path_ref);
+    return ok;
+}
+
+static void strip_at_location_buf(char *s) {
+    char *at = strchr(s, '@');
+    if (at) *at = '\0';
+}
+
+static const char *macos_vendor_from_id(uint16_t vid) {
+    switch (vid) {
+        case 0x106bu: return "Apple";
+        case 0x1002u: return "AMD";
+        case 0x8086u: return "Intel";
+        case 0x10deu: return "NVIDIA";
+        default: return NULL;
+    }
+}
+
+static void probe_macos_accelerators(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
+    if (!matching) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_gpu_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_gpu_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+    if (iter == 0) {
+        return;
+    }
+
+    io_object_t svc;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+
+        ERL_NIF_TERM path_term;
+        if (copy_iokit_service_path(svc, env, &path_term)) {
+            map_put(env, &dev, "id", path_term);
+        } else {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_path_unavailable"), *warnings_list);
+            *complete = 0;
+        }
+
+        io_name_t cls_name = "";
+        char io_class[128] = "";
+        CFTypeRef cls_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
+        if (cls_ref && cf_to_str(cls_ref, io_class, sizeof(io_class))) {
+            /* prefer IOClass property */
+        } else if (IOObjectGetClass(svc, cls_name) == KERN_SUCCESS && cls_name[0] != '\0') {
+            snprintf(io_class, sizeof(io_class), "%s", cls_name);
+        }
+        if (cls_ref) CFRelease(cls_ref);
+        if (io_class[0] != '\0') {
+            map_put_bin_key(env, &details, "iokit.class", make_bin(env, io_class));
+        }
+
+        char name_buf[128] = "";
+        char parent_class[128] = "";
+        int parent_has_pci = 0;
+        uint64_t parent_vram = 0;
+        uint64_t ps_min_khz = 0, ps_max_khz = 0;
+        int has_perf_states = 0;
+
+        io_registry_entry_t parent = 0;
+        if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) == KERN_SUCCESS && parent != 0) {
+            io_name_t pcls = "";
+            if (IOObjectGetClass(parent, pcls) == KERN_SUCCESS && pcls[0] != '\0') {
+                snprintf(parent_class, sizeof(parent_class), "%s", pcls);
+            }
+
+            CFTypeRef pname_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("name"), kCFAllocatorDefault, 0);
+            if (pname_ref) {
+                cf_to_str(pname_ref, name_buf, sizeof(name_buf));
+                CFRelease(pname_ref);
+            }
+            if (name_buf[0] == '\0') {
+                io_name_t pion = "";
+                if (IORegistryEntryGetName(parent, pion) == KERN_SUCCESS && pion[0] != '\0') {
+                    snprintf(name_buf, sizeof(name_buf), "%s", pion);
+                    strip_at_location_buf(name_buf);
+                }
+            }
+
+            CFTypeRef compat_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("compatible"), kCFAllocatorDefault, 0);
+            char compat_buf[128];
+            if (compat_ref && cf_to_str(compat_ref, compat_buf, sizeof(compat_buf))) {
+                map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat_buf));
+            }
+            if (compat_ref) CFRelease(compat_ref);
+
+            CFTypeRef ps_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("perf-states"), kCFAllocatorDefault, 0);
+            if (ps_ref) {
+                if (parse_perf_states_data(ps_ref, &ps_min_khz, &ps_max_khz)) {
+                    has_perf_states = 1;
+                }
+                CFRelease(ps_ref);
+            }
+
+            /* Parent PCI metadata if IOPCIDevice or has vendor-id + device-id */
+            uint64_t pvid = 0, pdid = 0;
+            CFTypeRef pvref = IORegistryEntryCreateCFProperty(parent, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+            CFTypeRef pdref = IORegistryEntryCreateCFProperty(parent, CFSTR("device-id"), kCFAllocatorDefault, 0);
+            if (pvref && cf_to_u64(pvref, &pvid) && pdref && cf_to_u64(pdref, &pdid)) {
+                parent_has_pci = 1;
+                ERL_NIF_TERM pci = enif_make_new_map(env);
+                map_put(env, &pci, "vendor_id", enif_make_uint64(env, pvid & 0xffffu));
+                map_put(env, &pci, "device_id", enif_make_uint64(env, pdid & 0xffffu));
+                uint64_t uv = 0;
+                CFTypeRef r;
+                r = IORegistryEntryCreateCFProperty(parent, CFSTR("subsystem-vendor-id"), kCFAllocatorDefault, 0);
+                if (r && cf_to_u64(r, &uv)) map_put(env, &pci, "subsystem_vendor_id", enif_make_uint64(env, uv & 0xffffu));
+                if (r) CFRelease(r);
+                r = IORegistryEntryCreateCFProperty(parent, CFSTR("subsystem-id"), kCFAllocatorDefault, 0);
+                if (r && cf_to_u64(r, &uv)) map_put(env, &pci, "subsystem_device_id", enif_make_uint64(env, uv & 0xffffu));
+                if (r) CFRelease(r);
+                r = IORegistryEntryCreateCFProperty(parent, CFSTR("revision-id"), kCFAllocatorDefault, 0);
+                if (r && cf_to_u64(r, &uv)) map_put(env, &pci, "revision", enif_make_uint64(env, uv & 0xffu));
+                if (r) CFRelease(r);
+                r = IORegistryEntryCreateCFProperty(parent, CFSTR("class-code"), kCFAllocatorDefault, 0);
+                if (r && cf_to_u64(r, &uv)) map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
+                if (r) CFRelease(r);
+                map_put(env, &dev, "pci", pci);
+            }
+            if (pvref) CFRelease(pvref);
+            if (pdref) CFRelease(pdref);
+
+            int is_builtin_intel = 0;
+            if (parent_has_pci && (pvid & 0xffffu) == 0x8086u) {
+                CFTypeRef bi_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("built-in"), kCFAllocatorDefault, 0);
+                if (bi_ref) {
+                    is_builtin_intel = 1;
+                    CFRelease(bi_ref);
+                }
+            }
+            if (!is_builtin_intel) {
+                uint64_t vram_tmp = 0;
+                CFTypeRef vref = IORegistryEntryCreateCFProperty(parent, CFSTR("VRAM,totalsize"), kCFAllocatorDefault, 0);
+                if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0) {
+                    parent_vram = vram_tmp;
+                }
+                if (vref) CFRelease(vref);
+                if (parent_vram == 0) {
+                    vref = IORegistryEntryCreateCFProperty(parent, CFSTR("ATY,memsize"), kCFAllocatorDefault, 0);
+                    if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0) parent_vram = vram_tmp;
+                    if (vref) CFRelease(vref);
+                }
+                if (parent_vram == 0) {
+                    vref = IORegistryEntryCreateCFProperty(parent, CFSTR("VRAM,totalMB"), kCFAllocatorDefault, 0);
+                    if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0) parent_vram = vram_tmp * 1024ULL * 1024ULL;
+                    if (vref) CFRelease(vref);
+                }
+            }
+
+            IOObjectRelease(parent);
+        }
+
+        if (name_buf[0] == '\0') {
+            io_name_t ion = "";
+            if (IORegistryEntryGetName(svc, ion) == KERN_SUCCESS && ion[0] != '\0') {
+                snprintf(name_buf, sizeof(name_buf), "%s", ion);
+                strip_at_location_buf(name_buf);
+            } else {
+                snprintf(name_buf, sizeof(name_buf), "gpu");
+            }
+        }
+        map_put(env, &dev, "name", make_bin(env, name_buf));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 10));
+
+        char sbuf[256];
+        char prov_class[128] = "";
+        CFTypeRef ref;
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
+        if (ref) {
+            cf_to_str(ref, prov_class, sizeof(prov_class));
+            CFRelease(ref);
+        }
+
+        const char *bus_atom = "unknown";
+        if (strcmp(io_class, "AppleParavirtGPU") == 0) {
+            bus_atom = parent_has_pci ? "pci" : "virtual";
+        } else if (strcmp(prov_class, "IOPCIDevice") == 0 || strcmp(parent_class, "IOPCIDevice") == 0 || parent_has_pci) {
+            bus_atom = "pci";
+        } else if (strcmp(prov_class, "AppleARMIODevice") == 0 || strncmp(io_class, "AGXAccelerator", 14) == 0) {
+            bus_atom = "soc";
+        }
+        map_put(env, &dev, "bus", enif_make_atom(env, bus_atom));
+
+        int cmd_enabled = 1;
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("CommandSubmissionEnabled"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_bool(ref, &cmd_enabled)) {
+            map_put(env, &dev, "state", enif_make_atom(env, cmd_enabled ? "ready" : "offline"));
+        } else {
+            map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        }
+        if (ref) CFRelease(ref);
+
+        uint64_t own_vid = 0;
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &own_vid)) {
+            const char *vname = macos_vendor_from_id((uint16_t)(own_vid & 0xffffu));
+            if (vname) map_put(env, &dev, "vendor", make_bin(env, vname));
+        }
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("model"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put(env, &dev, "model", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put(env, &dev, "driver", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IOSourceVersion"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put(env, &dev, "driver_version", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IONameMatched"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put_bin_key(env, &details, "iokit.name_matched", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put_bin_key(env, &details, "iokit.metal_plugin_name", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginClassName"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put_bin_key(env, &details, "iokit.metal_plugin_class_name", make_bin(env, sbuf));
+        if (ref) CFRelease(ref);
+
+        uint64_t core_count = 0;
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (ref) {
+            (void)cf_to_u64(ref, &core_count);
+            CFRelease(ref);
+        }
+
+        CFTypeRef cfg_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("GPUConfigurationVariable"), kCFAllocatorDefault, 0);
+        if (cfg_ref && CFGetTypeID(cfg_ref) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef dict = (CFDictionaryRef)cfg_ref;
+            uint64_t uv = 0;
+            CFTypeRef v;
+            if (core_count == 0) {
+                v = CFDictionaryGetValue(dict, CFSTR("num_cores"));
+                if (v && cf_to_u64(v, &uv) && uv > 0) core_count = uv;
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("gpu_gen"));
+            if (v && cf_to_u64(v, &uv)) map_put_bin_key(env, &details, "iokit.gpu_gen", enif_make_uint64(env, uv));
+            v = CFDictionaryGetValue(dict, CFSTR("gpu_var"));
+            if (v && cf_to_str(v, sbuf, sizeof(sbuf))) map_put_bin_key(env, &details, "iokit.gpu_var", make_bin(env, sbuf));
+            v = CFDictionaryGetValue(dict, CFSTR("num_mgpus"));
+            if (v && cf_to_u64(v, &uv)) map_put_bin_key(env, &details, "iokit.num_mgpus", enif_make_uint64(env, uv));
+            v = CFDictionaryGetValue(dict, CFSTR("num_gps"));
+            if (v && cf_to_u64(v, &uv)) map_put_bin_key(env, &details, "iokit.num_gps", enif_make_uint64(env, uv));
+        }
+        if (cfg_ref) CFRelease(cfg_ref);
+
+        if (core_count > 0) {
+            map_put(env, &dev, "compute_units", enif_make_uint64(env, core_count));
+        }
+        if (parent_vram > 0) {
+            map_put(env, &dev, "vram_bytes", enif_make_uint64(env, parent_vram));
+        }
+        if (has_perf_states) {
+            map_put(env, &dev, "min_freq_khz", enif_make_uint64(env, ps_min_khz));
+            map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, ps_max_khz));
+            map_put_bin_key(env, &details, "pmgr.freq_source", make_bin(env, "perf-states"));
+        }
+
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+        IOObjectRelease(svc);
+    }
+
+    if (!IOIteratorIsValid(iter)) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_registry_changed"), *warnings_list);
+        *complete = 0;
+    }
+    IOObjectRelease(iter);
+}
+
+static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    add_kernel_release(env, &root);
+
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+    int complete = 1;
+
+    probe_macos_accelerators(env, &devices, &warnings, &complete);
+
+    map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
+    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "raw_devices", devices);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __APPLE__ */
+
+/* ---------------- Linux Probe (Safe Read-Only, Zero-Wake Sysfs/Procfs) ---------------- */
+
+#if defined(__linux__)
+
+static int copy_str_bounded(char *out, size_t cap, const char *src) {
+    if (!out || !src || cap == 0) return 0;
+    size_t len = strlen(src);
+    if (len == 0 || len >= cap) return 0;
+    memcpy(out, src, len + 1);
+    return 1;
+}
+
+static int join_path(char *out, size_t cap, const char *a, const char *b) {
+    if (!out || !a || !b || cap == 0) return 0;
+    size_t alen = strlen(a);
+    size_t blen = strlen(b);
+    if (alen + blen + 1 > cap) return 0;
+    memcpy(out, a, alen);
+    memcpy(out + alen, b, blen + 1);
+    return 1;
+}
+
+static int join_path3(char *out, size_t cap, const char *a, const char *b, const char *c) {
+    if (!out || !a || !b || !c || cap == 0) return 0;
+    size_t alen = strlen(a);
+    size_t blen = strlen(b);
+    size_t clen = strlen(c);
+    if (alen + blen + clen + 1 > cap) return 0;
+    memcpy(out, a, alen);
+    memcpy(out + alen, b, blen);
+    memcpy(out + alen + blen, c, clen + 1);
+    return 1;
+}
+
+static int all_digits_str(const char *s) {
+    if (!s || s[0] == '\0') return 0;
+    for (const char *p = s; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' '  || buf[n - 1] == '\t' || buf[n - 1] == '\0')) {
+        buf[--n] = '\0';
+    }
+    size_t start = 0;
+    while (start < n && (buf[start] == ' ' || buf[start] == '\t' ||
+                         buf[start] == '\r' || buf[start] == '\n' || buf[start] == '\0')) {
+        start++;
+    }
+    if (start > 0) {
+        n -= start;
+        memmove(buf, buf + start, n + 1);
+    }
+    return n > 0 && buf[0] != '\0';
+}
+
+static int read_file_u64_base(const char *path, int base, uint64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    if (buf[0] == '-' || buf[0] == '+') return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(buf, &end, base);
+    if (errno != 0 || end == buf || *end != '\0') return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int read_file_i64(const char *path, int64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(buf, &end, 10);
+    if (errno != 0 || end == buf || *end != '\0') return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
+static int read_link_basename(const char *link_path, char *buf, size_t cap) {
+    char tmp[PATH_MAX];
+    ssize_t n = readlink(link_path, tmp, sizeof(tmp) - 1);
+    if (n <= 0) return 0;
+    tmp[n] = '\0';
+    const char *base = strrchr(tmp, '/');
+    base = base ? (base + 1) : tmp;
+    return copy_str_bounded(buf, cap, base);
+}
+
+static int resolve_sysfs_realpath_buf(const char *path, char *out, size_t cap) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return 0;
+    if (strncmp(resolved, "/sys/", 5) != 0) return 0;
+    return copy_str_bounded(out, cap, resolved);
+}
+
+static int is_sysfs_device_symlink(const char *path) {
+    struct stat st;
+    return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+}
+
+static DIR *open_sysfs_dir(
+    const char *path,
+    const char *label,
+    ErlNifEnv *env,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = opendir(path);
+    if (!d && errno != ENOENT && errno != ENOTDIR) {
+        char wbuf[128];
+        if (join_path(wbuf, sizeof(wbuf), "sysfs_dir_unreadable:", label)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+        *complete = 0;
+    }
+    return d;
+}
+
+static void attach_numa_node(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
+    char path[PATH_MAX];
+    int64_t iv = 0;
+    if (join_path(path, sizeof(path), dev_dir, "/numa_node") && read_file_i64(path, &iv) && iv >= 0) {
+        map_put(env, dev, "numa_node", enif_make_int64(env, iv));
+    }
+}
+
+static int read_dt_compatible(const char *dev_dir, char *buf, size_t cap) {
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/of_node/compatible")) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    if (n == 0) return 0;
+    buf[n] = '\0';
+    return strlen(buf) > 0;
+}
+
+static int read_uevent_field(const char *dev_dir, const char *prefix, char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/uevent")) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t plen = strlen(prefix);
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, prefix, plen) == 0) {
+            char *val = line + plen;
+            size_t len = strlen(val);
+            while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r')) val[--len] = '\0';
+            if (len > 0 && copy_str_bounded(out, cap, val)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void read_driver_and_version(
+    ErlNifEnv *env,
+    const char *dev_dir,
+    ERL_NIF_TERM *dev,
+    char *driver_out,
+    size_t driver_cap,
+    int put_term
+) {
+    char drv_link[PATH_MAX];
+    char drv_name[128] = "";
+    if (!join_path(drv_link, sizeof(drv_link), dev_dir, "/driver")) return;
+    if (read_link_basename(drv_link, drv_name, sizeof(drv_name))) {
+        if (put_term) map_put(env, dev, "driver", make_bin(env, drv_name));
+        if (driver_out && driver_cap > 0) copy_str_bounded(driver_out, driver_cap, drv_name);
+        char ver_path[PATH_MAX];
+        char ver_buf[128];
+        if (put_term && join_path(ver_path, sizeof(ver_path), dev_dir, "/driver/module/version") &&
+            read_file_str(ver_path, ver_buf, sizeof(ver_buf))) {
+            map_put(env, dev, "driver_version", make_bin(env, ver_buf));
+        }
+    }
+}
+
+static int read_module_name(const char *dev_dir, char *out, size_t cap) {
+    char mlink[PATH_MAX];
+    if (!join_path(mlink, sizeof(mlink), dev_dir, "/driver/module")) return 0;
+    return read_link_basename(mlink, out, cap);
+}
+
+static void read_iommu_group_into_list(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *groups_list) {
+    char path[PATH_MAX];
+    char base[64];
+    if (!join_path(path, sizeof(path), dev_dir, "/iommu_group")) return;
+    if (!read_link_basename(path, base, sizeof(base))) return;
+    if (!isdigit((unsigned char)base[0])) return;
+    char *end = NULL;
+    errno = 0;
+    unsigned long gid = strtoul(base, &end, 10);
+    if (errno == 0 && end != base && *end == '\0') {
+        *groups_list = enif_make_list_cell(env, enif_make_uint64(env, (uint64_t)gid), *groups_list);
+    }
+}
+
+static void attach_device_node_access(
+    ErlNifEnv *env,
+    const char *dev_path,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *warnings_list
+) {
+    struct stat st;
+    if (lstat(dev_path, &st) == 0) {
+        map_put(env, dev, "device_path", make_bin(env, dev_path));
+        int ok = (access(dev_path, R_OK | W_OK) == 0);
+        map_put(env, dev, "accessible", enif_make_atom(env, ok ? "true" : "false"));
+    } else {
+        char wbuf[512];
+        if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", dev_path)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+    }
+}
+
+static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
+    char df_root[PATH_MAX];
+    if (!join_path(df_root, sizeof(df_root), dev_dir, "/devfreq")) return;
+    DIR *d = opendir(df_root);
+    if (!d) return;
+
+    char best_name[256] = "";
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (best_name[0] == '\0' || strcmp(ent->d_name, best_name) < 0) {
+            copy_str_bounded(best_name, sizeof(best_name), ent->d_name);
+        }
+    }
+    closedir(d);
+    if (best_name[0] == '\0') return;
+
+    char df_dir[PATH_MAX];
+    if (!join_path3(df_dir, sizeof(df_dir), df_root, "/", best_name)) return;
+
+    uint64_t min_hz = 0, max_hz = 0;
+    char path[PATH_MAX];
+    if (join_path(path, sizeof(path), df_dir, "/available_frequencies")) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            char avail_buf[8192];
+            size_t n = fread(avail_buf, 1, sizeof(avail_buf) - 1, f);
+            int truncated = (n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
+            fclose(f);
+            if (truncated) {
+                while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
+            }
+            avail_buf[n] = '\0';
+            const char *p = avail_buf;
+            while (*p) {
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (!*p) break;
+                char *end = NULL;
+                errno = 0;
+                unsigned long long hz = strtoull(p, &end, 10);
+                if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
+                    hz >= 1000000ULL && hz <= 100000000000ULL) {
+                    if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
+                    if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
+                    p = end;
+                } else {
+                    while (*p && !isspace((unsigned char)*p)) p++;
+                }
+            }
+        }
+    }
+    uint64_t tmp_hz = 0;
+    if (min_hz == 0 && join_path(path, sizeof(path), df_dir, "/min_freq") &&
+        read_file_u64_base(path, 10, &tmp_hz) && tmp_hz >= 1000000ULL && tmp_hz <= 100000000000ULL) {
+        min_hz = tmp_hz;
+    }
+    if (max_hz == 0 && join_path(path, sizeof(path), df_dir, "/max_freq") &&
+        read_file_u64_base(path, 10, &tmp_hz) && tmp_hz >= 1000000ULL && tmp_hz <= 100000000000ULL) {
+        max_hz = tmp_hz;
+    }
+    if (min_hz > 0) map_put(env, dev, "min_freq_khz", enif_make_uint64(env, min_hz / 1000ULL));
+    if (max_hz > 0) map_put(env, dev, "max_freq_khz", enif_make_uint64(env, max_hz / 1000ULL));
+
+    if (join_path(path, sizeof(path), df_dir, "/cur_freq") &&
+        read_file_u64_base(path, 10, &tmp_hz) && tmp_hz >= 1000000ULL && tmp_hz <= 100000000000ULL) {
+        map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, tmp_hz / 1000ULL));
+    }
+}
+
+static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *dev) {
+    ERL_NIF_TERM pci = enif_make_new_map(env);
+    char path[PATH_MAX];
+    char sbuf[128];
+    uint64_t uv = 0;
+
+    if (read_uevent_field(pci_dir, "PCI_SLOT_NAME=", sbuf, sizeof(sbuf))) {
+        map_put(env, &pci, "slot", make_bin(env, sbuf));
+    } else {
+        const char *base = strrchr(pci_dir, '/');
+        if (base && base[1] != '\0') map_put(env, &pci, "slot", make_bin(env, base + 1));
+    }
+
+    if (join_path(path, sizeof(path), pci_dir, "/vendor") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "vendor_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/device") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "device_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_vendor") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "subsystem_vendor_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_device") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "subsystem_device_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/revision") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "revision", enif_make_uint64(env, uv & 0xffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
+        map_put(env, &pci, "current_link_speed_raw", make_bin(env, sbuf));
+
+    if (join_path(path, sizeof(path), pci_dir, "/current_link_width") &&
+        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
+        map_put(env, &pci, "current_link_width", enif_make_uint64(env, uv));
+
+    if (join_path(path, sizeof(path), pci_dir, "/max_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
+        map_put(env, &pci, "max_link_speed_raw", make_bin(env, sbuf));
+
+    if (join_path(path, sizeof(path), pci_dir, "/max_link_width") &&
+        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
+        map_put(env, &pci, "max_link_width", enif_make_uint64(env, uv));
+
+    map_put(env, dev, "pci", pci);
+}
+
+/* ---------------- DRM Exclusion & Driver Enrichment ---------------- */
+
+static int is_excluded_drm_driver(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    static const char *const excluded[] = {
+        "simple-framebuffer", "simpledrm", "efifb", "vesafb", "ofdrm",
+        "ast", "mgag200", "bochs-drm", "bochs", "cirrus", "qxl",
+        "hyperv_drm", "vboxvideo", "vkms", "vgem", "udl", "evdi",
+        "linlondp", "komeda", "rockchip-drm", "sun4i-drm", "imx-drm",
+        "meson-drm", "mediatek-drm", "exynos-drm", "tidss", "rcar-du",
+        "armada-drm", "sti-drm", "hdlcd", "malidp", "pl111_drm",
+        "atmel-hlcdc", "fsl-dcu-drm", "stm-ltdc", "ingenic-drm",
+        "mcde", "kirin-drm", "hisilicon", "msm_dpu"
+    };
+    for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+        if (strcmp(name, excluded[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_known_gpu_drm_driver(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    static const char *const known[] = {
+        "nvidia", "amdgpu", "radeon", "i915", "xe", "nouveau", "nova",
+        "asahi", "panthor", "panfrost", "lima", "v3d", "etnaviv",
+        "powervr", "pvrsrvkm", "vmwgfx"
+    };
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(name, known[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_msm_display_controller(const char *drv, const char *mod, const char *compat) {
+    if (strcmp(drv, "msm_dpu") == 0 || strcmp(drv, "msm_mdp") == 0) return 1;
+    if (strcmp(mod, "msm") == 0 && compat[0] != '\0') {
+        if (strstr(compat, "dpu") || strstr(compat, "mdp") || strstr(compat, "mdss")) return 1;
+    }
+    return 0;
+}
+
+static int should_include_drm(const char *drv, const char *mod, int has_render) {
+    if (is_excluded_drm_driver(drv) || is_excluded_drm_driver(mod)) return 0;
+    if (strcmp(drv, "vc4") == 0 || strcmp(drv, "vc4-drm") == 0 || strcmp(mod, "vc4") == 0) {
+        return has_render;
+    }
+    if (strcmp(drv, "virtio-pci") == 0 || strcmp(drv, "virtio_gpu") == 0 || strcmp(mod, "virtio_gpu") == 0) {
+        return has_render;
+    }
+    return has_render || is_known_gpu_drm_driver(drv) || is_known_gpu_drm_driver(mod);
+}
+
+static void enrich_linux_amdgpu(
+    ErlNifEnv *env,
+    const char *phys_dir,
+    int is_suspended,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *details
+) {
+    char path[PATH_MAX];
+    char sbuf[256];
+    uint64_t uv = 0;
+
+    if (join_path(path, sizeof(path), phys_dir, "/mem_info_vram_total") &&
+        read_file_u64_base(path, 10, &uv) && uv > 0) {
+        map_put(env, dev, "vram_bytes", enif_make_uint64(env, uv));
+    }
+    if (join_path(path, sizeof(path), phys_dir, "/mem_info_gtt_total") &&
+        read_file_u64_base(path, 10, &uv) && uv > 0) {
+        map_put_bin_key(env, details, "amdgpu.gtt_total_bytes", enif_make_uint64(env, uv));
+    }
+    if (join_path(path, sizeof(path), phys_dir, "/vbios_version") &&
+        read_file_str(path, sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, details, "amdgpu.vbios_version", make_bin(env, sbuf));
+    }
+    if (join_path(path, sizeof(path), phys_dir, "/product_name") &&
+        read_file_str(path, sbuf, sizeof(sbuf))) {
+        map_put(env, dev, "model", make_bin(env, sbuf));
+    }
+    struct stat st;
+    if (join_path(path, sizeof(path), phys_dir, "/smartshift_apu_power") && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        map_put_bin_key(env, details, "amdgpu.is_apu", enif_make_atom(env, "true"));
+    }
+
+    int64_t maj = -1, min = -1, rev = -1;
+    if (join_path(path, sizeof(path), phys_dir, "/ip_discovery/die/0/GC/0/major") && read_file_i64(path, &maj) &&
+        join_path(path, sizeof(path), phys_dir, "/ip_discovery/die/0/GC/0/minor") && read_file_i64(path, &min) &&
+        join_path(path, sizeof(path), phys_dir, "/ip_discovery/die/0/GC/0/revision") && read_file_i64(path, &rev) &&
+        maj >= 0 && min >= 0 && rev >= 0) {
+        snprintf(sbuf, sizeof(sbuf), "%lld.%lld.%lld", (long long)maj, (long long)min, (long long)rev);
+        map_put_bin_key(env, details, "amdgpu.gc_version", make_bin(env, sbuf));
+    }
+
+    if (!is_suspended && join_path(path, sizeof(path), phys_dir, "/pp_dpm_sclk")) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            uint64_t min_mhz = 0, max_mhz = 0, cur_mhz = 0;
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                int is_cur = (strchr(line, '*') != NULL);
+                char *colon = strchr(line, ':');
+                if (!colon) continue;
+                char *p = colon + 1;
+                while (*p) {
+                    while (*p && (isspace((unsigned char)*p) || *p == '*')) p++;
+                    if (!*p) break;
+                    char *start = p;
+                    while (*p && !isspace((unsigned char)*p) && *p != '*') p++;
+                    size_t len = (size_t)(p - start);
+                    if (len > 3 && strncasecmp(start + len - 3, "mhz", 3) == 0) {
+                        char num[32];
+                        size_t nlen = len - 3;
+                        if (nlen > 0 && nlen < sizeof(num)) {
+                            memcpy(num, start, nlen);
+                            num[nlen] = '\0';
+                            if (all_digits_str(num)) {
+                                unsigned long long mhz = strtoull(num, NULL, 10);
+                                if (mhz > 0) {
+                                    if (min_mhz == 0 || mhz < min_mhz) min_mhz = (uint64_t)mhz;
+                                    if (mhz > max_mhz) max_mhz = (uint64_t)mhz;
+                                    if (is_cur) cur_mhz = (uint64_t)mhz;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fclose(f);
+            if (min_mhz > 0) map_put(env, dev, "min_freq_khz", enif_make_uint64(env, min_mhz * 1000ULL));
+            if (max_mhz > 0) map_put(env, dev, "max_freq_khz", enif_make_uint64(env, max_mhz * 1000ULL));
+            if (cur_mhz > 0) map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, cur_mhz * 1000ULL));
+        }
+    }
+}
+
+static void enrich_linux_i915(ErlNifEnv *env, const char *phys_dir, int is_suspended, ERL_NIF_TERM *dev) {
+    char path[PATH_MAX];
+    uint64_t uv = 0;
+    if (join_path(path, sizeof(path), phys_dir, "/lmem_total_bytes") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "vram_bytes", enif_make_uint64(env, uv));
+    if (join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_RPn_freq_mhz") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    if (join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_RP0_freq_mhz") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    if (!is_suspended && join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_act_freq_mhz") &&
+        read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+}
+
+static void enrich_linux_xe(
+    ErlNifEnv *env,
+    const char *phys_dir,
+    int is_suspended,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *details
+) {
+    char path[PATH_MAX];
+    uint64_t uv = 0;
+    if (join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/rpn_freq") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    if (join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/rp0_freq") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    if (!is_suspended && join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/act_freq") &&
+        read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    struct stat st;
+    if (join_path(path, sizeof(path), phys_dir, "/tile0/memory/freq0") && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        map_put_bin_key(env, details, "xe.has_vram", enif_make_atom(env, "true"));
+    }
+}
+
+typedef struct {
+    char phys_dir[PATH_MAX];
+    char card_name[64];
+    char render_name[64];
+} DrmGroup;
+
+static void probe_linux_drm(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete,
+    char *msm_render_out,
+    size_t msm_render_cap
+) {
+    DIR *d = open_sysfs_dir("/sys/class/drm", "drm", env, warnings_list, complete);
+    if (!d) return;
+
+    DrmGroup *groups = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '.' || strchr(name, '-') != NULL) continue;
+        int is_render = 0;
+        int is_card = 0;
+        if (strncmp(name, "renderD", 7) == 0 && all_digits_str(name + 7)) {
+            is_render = 1;
+        } else if (strncmp(name, "card", 4) == 0 && all_digits_str(name + 4)) {
+            is_card = 1;
+        } else {
+            continue;
+        }
+
+        char cdir[PATH_MAX], dlink[PATH_MAX], phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/drm/", name)) continue;
+        if (!join_path(dlink, sizeof(dlink), cdir, "/device")) continue;
+        if (!resolve_sysfs_realpath_buf(dlink, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) {
+                *warnings_list = enif_make_list_cell(env, make_bin(env, "vanished_sysfs_device:drm"), *warnings_list);
+                continue;
+            }
+        }
+
+        size_t idx = count;
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(groups[i].phys_dir, phys_dir) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == count) {
+            if (count == cap) {
+                size_t new_cap = cap ? cap * 2 : 8;
+                DrmGroup *next = (DrmGroup *)enif_alloc(new_cap * sizeof(DrmGroup));
+                if (!next) continue;
+                if (groups) {
+                    memcpy(next, groups, count * sizeof(DrmGroup));
+                    enif_free(groups);
+                }
+                groups = next;
+                cap = new_cap;
+            }
+            memset(&groups[idx], 0, sizeof(DrmGroup));
+            copy_str_bounded(groups[idx].phys_dir, sizeof(groups[idx].phys_dir), phys_dir);
+            count++;
+        }
+
+        if (is_render) {
+            if (groups[idx].render_name[0] == '\0' || strcmp(name, groups[idx].render_name) < 0) {
+                copy_str_bounded(groups[idx].render_name, sizeof(groups[idx].render_name), name);
+            }
+        } else if (is_card) {
+            if (groups[idx].card_name[0] == '\0' || strcmp(name, groups[idx].card_name) < 0) {
+                copy_str_bounded(groups[idx].card_name, sizeof(groups[idx].card_name), name);
+            }
+        }
+    }
+    closedir(d);
+
+    for (size_t i = 0; i < count; i++) {
+        const char *phys_dir = groups[i].phys_dir;
+        const char *card_name = groups[i].card_name;
+        const char *render_name = groups[i].render_name;
+
+        char drv[128] = "";
+        char mod[128] = "";
+        char compat[128] = "";
+        read_driver_and_version(env, phys_dir, NULL, drv, sizeof(drv), 0);
+        read_module_name(phys_dir, mod, sizeof(mod));
+        read_dt_compatible(phys_dir, compat, sizeof(compat));
+
+        if (is_msm_display_controller(drv, mod, compat)) {
+            if (msm_render_out) {
+                const char *chosen = render_name[0] != '\0' ? render_name : card_name;
+                if (chosen[0] != '\0') {
+                    int chosen_is_render = (strncmp(chosen, "renderD", 7) == 0);
+                    int prev_is_render = (strncmp(msm_render_out, "renderD", 7) == 0);
+                    if (msm_render_out[0] == '\0' ||
+                        (chosen_is_render && !prev_is_render) ||
+                        (chosen_is_render == prev_is_render && strcmp(chosen, msm_render_out) < 0)) {
+                        copy_str_bounded(msm_render_out, msm_render_cap, chosen);
+                    }
+                }
+            }
+            continue;
+        }
+        if (!should_include_drm(drv, mod, render_name[0] != '\0')) {
+            continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        const char *primary_name = render_name[0] != '\0' ? render_name : card_name;
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, primary_name));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 20));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "drm"));
+
+        char dev_node[128];
+        if (render_name[0] != '\0' && join_path(dev_node, sizeof(dev_node), "/dev/dri/", render_name)) {
+            map_put_bin_key(env, &details, "drm.render_node", make_bin(env, dev_node));
+        }
+        if (card_name[0] != '\0' && join_path(dev_node, sizeof(dev_node), "/dev/dri/", card_name)) {
+            map_put_bin_key(env, &details, "drm.card_node", make_bin(env, dev_node));
+        }
+        if (join_path(dev_node, sizeof(dev_node), "/dev/dri/", primary_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+
+        char sub_link[PATH_MAX], sub_name[64] = "";
+        int is_pci = 0;
+        const char *bus_atom = "unknown";
+        if (join_path(sub_link, sizeof(sub_link), phys_dir, "/subsystem") &&
+            read_link_basename(sub_link, sub_name, sizeof(sub_name))) {
+            if (strcmp(sub_name, "pci") == 0) {
+                is_pci = 1;
+                bus_atom = "pci";
+                attach_pci_info(env, phys_dir, &dev);
+            } else if (strcmp(sub_name, "platform") == 0) {
+                bus_atom = "soc";
+            }
+        }
+        if (!is_pci && (strcmp(drv, "virtio_gpu") == 0 || strcmp(mod, "virtio_gpu") == 0)) {
+            bus_atom = "virtual";
+        }
+        map_put(env, &dev, "bus", enif_make_atom(env, bus_atom));
+        attach_numa_node(env, phys_dir, &dev);
+
+        if (drv[0] != '\0') {
+            read_driver_and_version(env, phys_dir, &dev, NULL, 0, 1);
+        } else if (mod[0] != '\0') {
+            map_put(env, &dev, "driver", make_bin(env, mod));
+        }
+        read_iommu_group_into_list(env, phys_dir, &iommu);
+
+        char path[PATH_MAX], sbuf[256];
+        int is_suspended = 0;
+        if (join_path(path, sizeof(path), phys_dir, "/power/runtime_status") &&
+            read_file_str(path, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, sbuf));
+            if (strcmp(sbuf, "suspended") == 0) is_suspended = 1;
+        }
+        if (compat[0] != '\0') {
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat));
+        }
+        if (join_path(path, sizeof(path), phys_dir, "/firmware_node/hid") &&
+            read_file_str(path, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "acpi.hid", make_bin(env, sbuf));
+        }
+        if (join_path(path, sizeof(path), phys_dir, "/modalias") &&
+            read_file_str(path, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+        }
+
+        if (strcmp(drv, "amdgpu") == 0) {
+            enrich_linux_amdgpu(env, phys_dir, is_suspended, &dev, &details);
+        } else if (strcmp(drv, "i915") == 0) {
+            enrich_linux_i915(env, phys_dir, is_suspended, &dev);
+        } else if (strcmp(drv, "xe") == 0) {
+            enrich_linux_xe(env, phys_dir, is_suspended, &dev, &details);
+        } else {
+            read_devfreq_info(env, phys_dir, &dev);
+        }
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+
+    if (groups) enif_free(groups);
+}
+
+/* ---------------- Probe 2: AMD KFD Topology ---------------- */
+
+static uint64_t sum_kfd_fb_vram(const char *mem_banks_dir) {
+    DIR *d = opendir(mem_banks_dir);
+    if (!d) return 0;
+    uint64_t total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!all_digits_str(ent->d_name)) continue;
+        char ppath[PATH_MAX];
+        if (!join_path3(ppath, sizeof(ppath), mem_banks_dir, "/", ent->d_name)) continue;
+        char fpath[PATH_MAX];
+        if (!join_path(fpath, sizeof(fpath), ppath, "/properties")) continue;
+        FILE *f = fopen(fpath, "r");
+        if (!f) continue;
+        int64_t heap_type = -1;
+        uint64_t size_bytes = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char key[64];
+            long long val = 0;
+            if (sscanf(line, "%63s %lld", key, &val) == 2) {
+                if (strcmp(key, "heap_type") == 0) heap_type = (int64_t)val;
+                else if (strcmp(key, "size_in_bytes") == 0 && val > 0) size_bytes = (uint64_t)val;
+            }
+        }
+        fclose(f);
+        if ((heap_type == 1 || heap_type == 2) && size_bytes > 0) {
+            total += size_bytes;
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+static void probe_linux_kfd(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *nodes_dir = "/sys/class/kfd/kfd/topology/nodes";
+    DIR *d = open_sysfs_dir(nodes_dir, "kfd", env, warnings_list, complete);
+    if (!d) return;
+
+    struct stat st;
+    int has_kfd_dev = (lstat("/dev/kfd", &st) == 0);
+    int kfd_rw = has_kfd_dev ? (access("/dev/kfd", R_OK | W_OK) == 0) : 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!all_digits_str(ent->d_name)) continue;
+        char ndir[PATH_MAX], ppath[PATH_MAX];
+        if (!join_path3(ndir, sizeof(ndir), nodes_dir, "/", ent->d_name)) continue;
+        if (!join_path(ppath, sizeof(ppath), ndir, "/properties")) continue;
+
+        FILE *f = fopen(ppath, "r");
+        if (!f) continue;
+        uint64_t simd = 0, simd_per_cu = 0, gfx_ver = 0, max_clk = 0;
+        uint64_t cpu_cores = 0, wave_size = 0, lds_kb = 0;
+        uint64_t render_minor = 0, domain = 0, loc_id = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char key[64];
+            unsigned long long val = 0;
+            if (sscanf(line, "%63s %llu", key, &val) == 2) {
+                if (strcmp(key, "simd_count") == 0) simd = (uint64_t)val;
+                else if (strcmp(key, "simd_per_cu") == 0) simd_per_cu = (uint64_t)val;
+                else if (strcmp(key, "gfx_target_version") == 0) gfx_ver = (uint64_t)val;
+                else if (strcmp(key, "max_engine_clk_fcompute") == 0) max_clk = (uint64_t)val;
+                else if (strcmp(key, "cpu_cores_count") == 0) cpu_cores = (uint64_t)val;
+                else if (strcmp(key, "wave_front_size") == 0) wave_size = (uint64_t)val;
+                else if (strcmp(key, "lds_size_in_kb") == 0) lds_kb = (uint64_t)val;
+                else if (strcmp(key, "drm_render_minor") == 0) render_minor = (uint64_t)val;
+                else if (strcmp(key, "domain") == 0) domain = (uint64_t)val;
+                else if (strcmp(key, "location_id") == 0) loc_id = (uint64_t)val;
+            }
+        }
+        fclose(f);
+        if (simd == 0 && gfx_ver == 0) continue;
+
+        char phys_id[PATH_MAX] = "";
+        if (render_minor > 0) {
+            char rdir[128];
+            snprintf(rdir, sizeof(rdir), "/sys/class/drm/renderD%llu/device", (unsigned long long)render_minor);
+            (void)resolve_sysfs_realpath_buf(rdir, phys_id, sizeof(phys_id));
+        }
+        if (phys_id[0] == '\0' && loc_id > 0) {
+            char pdir[128];
+            unsigned int bus = (unsigned int)((loc_id >> 8) & 0xffu);
+            unsigned int devno = (unsigned int)((loc_id >> 3) & 0x1fu);
+            unsigned int fn = (unsigned int)(loc_id & 0x7u);
+            snprintf(pdir, sizeof(pdir), "/sys/bus/pci/devices/%04x:%02x:%02x.%x",
+                     (unsigned int)(domain & 0xffffu), bus, devno, fn);
+            (void)resolve_sysfs_realpath_buf(pdir, phys_id, sizeof(phys_id));
+        }
+        if (phys_id[0] == '\0') {
+            if (!join_path(phys_id, sizeof(phys_id), "kfd:", ent->d_name)) continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        char name_buf[300];
+        if (!join_path(name_buf, sizeof(name_buf), "kfd", ent->d_name)) continue;
+
+        map_put(env, &dev, "id", make_bin(env, phys_id));
+        map_put(env, &dev, "name", make_bin(env, name_buf));
+        map_put(env, &dev, "vendor", make_bin(env, "AMD"));
+        map_put(env, &dev, "family", make_bin(env, "amdgpu"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+        map_put(env, &dev, "driver", make_bin(env, "amdgpu"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 30));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+
+        if (gfx_ver >= 10000ULL) {
+            uint64_t maj = gfx_ver / 10000ULL;
+            uint64_t min = (gfx_ver / 100ULL) % 100ULL;
+            uint64_t step = gfx_ver % 100ULL;
+            if (step <= 15ULL) {
+                char arch_buf[32];
+                snprintf(arch_buf, sizeof(arch_buf), "gfx%llu%llu%llx",
+                         (unsigned long long)maj, (unsigned long long)min, (unsigned long long)step);
+                map_put(env, &dev, "architecture", make_bin(env, arch_buf));
+            }
+        }
+        if (simd > 0 && simd_per_cu > 0 && (simd % simd_per_cu) == 0) {
+            map_put(env, &dev, "compute_units", enif_make_uint64(env, simd / simd_per_cu));
+        }
+        if (max_clk > 0) {
+            map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, max_clk * 1000ULL));
+        }
+        char mb_dir[PATH_MAX];
+        if (cpu_cores == 0 && join_path(mb_dir, sizeof(mb_dir), ndir, "/mem_banks")) {
+            uint64_t fb_vram = sum_kfd_fb_vram(mb_dir);
+            if (fb_vram > 0) map_put(env, &dev, "vram_bytes", enif_make_uint64(env, fb_vram));
+        }
+
+        map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, strtoull(ent->d_name, NULL, 10)));
+        if (has_kfd_dev) map_put_bin_key(env, &details, "kfd.accessible", enif_make_atom(env, kfd_rw ? "true" : "false"));
+        if (simd > 0) map_put_bin_key(env, &details, "kfd.simd_count", enif_make_uint64(env, simd));
+        if (wave_size > 0) map_put_bin_key(env, &details, "kfd.wave_front_size", enif_make_uint64(env, wave_size));
+        if (lds_kb > 0) map_put_bin_key(env, &details, "kfd.lds_size_kb", enif_make_uint64(env, lds_kb));
+        if (cpu_cores > 0) map_put_bin_key(env, &details, "kfd.cpu_cores_count", enif_make_uint64(env, cpu_cores));
+
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+/* ---------------- Probe 3: Arm mali_kbase, Qualcomm adreno/kgsl, NVIDIA nvgpu ---------------- */
+
+static void probe_linux_mali_kbase(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/class/misc", "misc_mali", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "mali", 4) != 0 || !all_digits_str(ent->d_name + 4)) continue;
+        char cdir[PATH_MAX], dlink[PATH_MAX], phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/misc/", ent->d_name)) continue;
+        if (!join_path(dlink, sizeof(dlink), cdir, "/device")) continue;
+        if (!resolve_sysfs_realpath_buf(dlink, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "vendor", make_bin(env, "Arm"));
+        map_put(env, &dev, "family", make_bin(env, "mali"));
+        map_put(env, &dev, "kind", enif_make_atom(env, "integrated"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "memory_model", enif_make_atom(env, "unified"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 20));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "misc"));
+
+        char dev_node[128];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/", ent->d_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0, 1);
+        read_devfreq_info(env, phys_dir, &dev);
+        read_iommu_group_into_list(env, phys_dir, &iommu);
+        attach_numa_node(env, phys_dir, &dev);
+
+        char path[PATH_MAX], sbuf[256];
+        if (join_path(path, sizeof(path), phys_dir, "/gpuinfo") && read_file_str(path, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "mali.gpuinfo", make_bin(env, sbuf));
+            char copy[256];
+            copy_str_bounded(copy, sizeof(copy), sbuf);
+            char *save = NULL;
+            char *tok = strtok_r(copy, " \t\r\n", &save);
+            if (tok && tok[0] != '\0') map_put(env, &dev, "model", make_bin(env, tok));
+            char *prev = tok;
+            while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
+                if ((strcmp(tok, "cores") == 0 || strcmp(tok, "core") == 0) && prev && all_digits_str(prev)) {
+                    unsigned long long c = strtoull(prev, NULL, 10);
+                    if (c > 0) map_put(env, &dev, "compute_units", enif_make_uint64(env, (uint64_t)c));
+                    break;
+                }
+                prev = tok;
+            }
+        }
+        if (join_path(path, sizeof(path), phys_dir, "/firmware_node/hid") && read_file_str(path, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "acpi.hid", make_bin(env, sbuf));
+        if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+        if (join_path(path, sizeof(path), phys_dir, "/modalias") && read_file_str(path, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_adreno_and_kgsl(
+    ErlNifEnv *env,
+    const char *msm_render_name,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *adreno_dir = "/sys/bus/platform/drivers/adreno";
+    DIR *d = open_sysfs_dir(adreno_dir, "adreno", env, warnings_list, complete);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.' || strcmp(ent->d_name, "module") == 0) continue;
+            char epath[PATH_MAX], phys_dir[PATH_MAX];
+            if (!join_path3(epath, sizeof(epath), adreno_dir, "/", ent->d_name)) continue;
+            if (!is_sysfs_device_symlink(epath)) continue;
+            if (!resolve_sysfs_realpath_buf(epath, phys_dir, sizeof(phys_dir))) continue;
+
+            ERL_NIF_TERM dev = enif_make_new_map(env);
+            ERL_NIF_TERM details = enif_make_new_map(env);
+            ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+            const char *name = (msm_render_name && msm_render_name[0] != '\0') ? msm_render_name : ent->d_name;
+            map_put(env, &dev, "id", make_bin(env, phys_dir));
+            map_put(env, &dev, "name", make_bin(env, name));
+            map_put(env, &dev, "vendor", make_bin(env, "Qualcomm"));
+            map_put(env, &dev, "family", make_bin(env, "adreno"));
+            map_put(env, &dev, "kind", enif_make_atom(env, "integrated"));
+            map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+            map_put(env, &dev, "memory_model", enif_make_atom(env, "unified"));
+            map_put(env, &dev, "phase", enif_make_uint(env, 1));
+            map_put(env, &dev, "priority", enif_make_uint(env, 20));
+            map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+            map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "platform"));
+
+            if (msm_render_name && msm_render_name[0] != '\0') {
+                char dnode[128];
+                if (join_path(dnode, sizeof(dnode), "/dev/dri/", msm_render_name)) {
+                    attach_device_node_access(env, dnode, &dev, warnings_list);
+                    const char *k = strncmp(msm_render_name, "renderD", 7) == 0 ? "drm.render_node" : "drm.card_node";
+                    map_put_bin_key(env, &details, k, make_bin(env, dnode));
+                }
+            }
+            read_driver_and_version(env, phys_dir, &dev, NULL, 0, 1);
+            read_devfreq_info(env, phys_dir, &dev);
+            read_iommu_group_into_list(env, phys_dir, &iommu);
+            attach_numa_node(env, phys_dir, &dev);
+
+            char path[PATH_MAX], sbuf[256];
+            if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)))
+                map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+            if (join_path(path, sizeof(path), phys_dir, "/modalias") && read_file_str(path, sbuf, sizeof(sbuf)))
+                map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+
+            map_put(env, &dev, "iommu_groups", iommu);
+            map_put(env, &dev, "details", details);
+            *devices_list = enif_make_list_cell(env, dev, *devices_list);
+        }
+        closedir(d);
+    }
+
+    DIR *kd = open_sysfs_dir("/sys/class/kgsl", "kgsl", env, warnings_list, complete);
+    if (!kd) return;
+    struct dirent *kent;
+    while ((kent = readdir(kd)) != NULL) {
+        if (strncmp(kent->d_name, "kgsl-3d", 7) != 0) continue;
+        char cdir[PATH_MAX], dlink[PATH_MAX], phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/kgsl/", kent->d_name)) continue;
+        if (!join_path(dlink, sizeof(dlink), cdir, "/device")) continue;
+        if (!resolve_sysfs_realpath_buf(dlink, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, kent->d_name));
+        map_put(env, &dev, "vendor", make_bin(env, "Qualcomm"));
+        map_put(env, &dev, "family", make_bin(env, "adreno"));
+        map_put(env, &dev, "kind", enif_make_atom(env, "integrated"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "memory_model", enif_make_atom(env, "unified"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 20));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "kgsl"));
+
+        char dev_node[128];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/", kent->d_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+        char drv[128] = "";
+        read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
+        if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "kgsl"));
+        read_devfreq_info(env, phys_dir, &dev);
+        read_iommu_group_into_list(env, phys_dir, &iommu);
+        attach_numa_node(env, phys_dir, &dev);
+
+        char path[PATH_MAX], sbuf[128];
+        uint64_t uv = 0;
+        ERL_NIF_TERM dummy;
+        if (!enif_get_map_value(env, dev, enif_make_atom(env, "max_freq_khz"), &dummy) &&
+            join_path(path, sizeof(path), cdir, "/max_gpuclk") &&
+            read_file_u64_base(path, 10, &uv) && uv >= 1000000ULL) {
+            map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, uv / 1000ULL));
+        }
+        if (join_path(path, sizeof(path), cdir, "/gpu_model") && read_file_str(path, sbuf, sizeof(sbuf)))
+            map_put(env, &dev, "model", make_bin(env, sbuf));
+        if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(kd);
+}
+
+static void probe_linux_nvgpu(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *dir = "/sys/bus/platform/drivers/nvgpu";
+    DIR *d = open_sysfs_dir(dir, "nvgpu", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.' || strcmp(ent->d_name, "module") == 0) continue;
+        char epath[PATH_MAX], phys_dir[PATH_MAX];
+        if (!join_path3(epath, sizeof(epath), dir, "/", ent->d_name)) continue;
+        if (!is_sysfs_device_symlink(epath)) continue;
+        if (!resolve_sysfs_realpath_buf(epath, phys_dir, sizeof(phys_dir))) continue;
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, "nvhost-gpu"));
+        map_put(env, &dev, "vendor", make_bin(env, "NVIDIA"));
+        map_put(env, &dev, "family", make_bin(env, "nvidia"));
+        map_put(env, &dev, "kind", enif_make_atom(env, "integrated"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "memory_model", enif_make_atom(env, "unified"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 20));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "platform"));
+
+        struct stat st;
+        if (lstat("/dev/nvhost-gpu", &st) == 0) {
+            attach_device_node_access(env, "/dev/nvhost-gpu", &dev, warnings_list);
+        } else if (lstat("/dev/nvgpu/igpu0/ctrl", &st) == 0) {
+            attach_device_node_access(env, "/dev/nvgpu/igpu0/ctrl", &dev, warnings_list);
+        } else {
+            attach_device_node_access(env, "/dev/nvhost-gpu", &dev, warnings_list);
+        }
+
+        char drv[128] = "";
+        read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
+        if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "nvgpu"));
+        read_devfreq_info(env, phys_dir, &dev);
+        read_iommu_group_into_list(env, phys_dir, &iommu);
+        attach_numa_node(env, phys_dir, &dev);
+
+        char path[PATH_MAX], sbuf[256];
+        if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+        if (join_path(path, sizeof(path), phys_dir, "/modalias") && read_file_str(path, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+/* ---------------- Probe 4: NVIDIA /proc/driver/nvidia ---------------- */
+
+static int is_dotted_version_str(const char *s) {
+    size_t len = strlen(s);
+    if (len < 3 || !isdigit((unsigned char)s[0]) || !isdigit((unsigned char)s[len - 1])) return 0;
+    int dots = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '.') dots++;
+        else if (!isdigit((unsigned char)s[i])) return 0;
+    }
+    return dots >= 1;
+}
+
+static void trim_inplace(char *s) {
+    char *start = s;
+    while (*start && isspace((unsigned char)*start)) start++;
+    size_t len = strlen(start);
+    while (len > 0 && isspace((unsigned char)start[len - 1])) len--;
+    memmove(s, start, len);
+    s[len] = '\0';
+}
+
+static void probe_linux_nvidia_proc(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    char drv_ver[64] = "";
+    int has_open_mod = 0;
+    int open_mod = 0;
+
+    FILE *vf = fopen("/proc/driver/nvidia/version", "r");
+    if (vf) {
+        char vbuf[1024];
+        size_t n = fread(vbuf, 1, sizeof(vbuf) - 1, vf);
+        fclose(vf);
+        vbuf[n] = '\0';
+        has_open_mod = 1;
+        open_mod = (strstr(vbuf, "Open Kernel Module") != NULL);
+        char *nl = strpbrk(vbuf, "\r\n");
+        if (nl) *nl = '\0';
+        char *save = NULL;
+        for (char *tok = strtok_r(vbuf, " \t", &save); tok != NULL; tok = strtok_r(NULL, " \t", &save)) {
+            if (is_dotted_version_str(tok)) {
+                copy_str_bounded(drv_ver, sizeof(drv_ver), tok);
+                break;
+            }
+        }
+    }
+
+    struct stat st;
+    int has_uvm = (lstat("/dev/nvidia-uvm", &st) == 0);
+    int uvm_rw = has_uvm ? (access("/dev/nvidia-uvm", R_OK | W_OK) == 0) : 0;
+
+    const char *gpus_dir = "/proc/driver/nvidia/gpus";
+    DIR *d = open_sysfs_dir(gpus_dir, "nvidia_proc", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char gdir[PATH_MAX], ipath[PATH_MAX];
+        if (!join_path3(gdir, sizeof(gdir), gpus_dir, "/", ent->d_name)) continue;
+        if (!join_path(ipath, sizeof(ipath), gdir, "/information")) continue;
+
+        FILE *inf = fopen(ipath, "r");
+        if (!inf) continue;
+
+        char model[128] = "", vbios[64] = "", bus_type[64] = "", dma_size[64] = "";
+        char slot[64] = "", firmware[64] = "";
+        int has_minor = 0;
+        uint64_t minor = 0;
+        int excluded = 0;
+
+        char line[256];
+        while (fgets(line, sizeof(line), inf)) {
+            char *colon = strchr(line, ':');
+            if (!colon) continue;
+            *colon = '\0';
+            char *k = line;
+            char *v = colon + 1;
+            trim_inplace(k);
+            trim_inplace(v);
+            if (v[0] == '\0' || strcmp(k, "GPU UUID") == 0) continue;
+
+            if (strcmp(k, "Model") == 0) copy_str_bounded(model, sizeof(model), v);
+            else if (strcmp(k, "Video BIOS") == 0) copy_str_bounded(vbios, sizeof(vbios), v);
+            else if (strcmp(k, "Bus Type") == 0) copy_str_bounded(bus_type, sizeof(bus_type), v);
+            else if (strcmp(k, "DMA Size") == 0) copy_str_bounded(dma_size, sizeof(dma_size), v);
+            else if (strcmp(k, "Bus Location") == 0) copy_str_bounded(slot, sizeof(slot), v);
+            else if (strcmp(k, "GPU Firmware") == 0) copy_str_bounded(firmware, sizeof(firmware), v);
+            else if (strcmp(k, "Device Minor") == 0 && all_digits_str(v)) {
+                minor = (uint64_t)strtoull(v, NULL, 10);
+                has_minor = 1;
+            } else if (strcmp(k, "GPU Excluded") == 0) {
+                excluded = (strcasecmp(v, "yes") == 0);
+            }
+        }
+        fclose(inf);
+
+        if (slot[0] == '\0') copy_str_bounded(slot, sizeof(slot), ent->d_name);
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        char pci_lookup[PATH_MAX], phys_dir[PATH_MAX];
+        if (join_path(pci_lookup, sizeof(pci_lookup), "/sys/bus/pci/devices/", slot) &&
+            resolve_sysfs_realpath_buf(pci_lookup, phys_dir, sizeof(phys_dir))) {
+            map_put(env, &dev, "id", make_bin(env, phys_dir));
+            attach_pci_info(env, phys_dir, &dev);
+            attach_numa_node(env, phys_dir, &dev);
+            read_iommu_group_into_list(env, phys_dir, &iommu);
+        } else {
+            char fallback_id[128];
+            if (join_path(fallback_id, sizeof(fallback_id), "nvidia:", slot)) {
+                map_put(env, &dev, "id", make_bin(env, fallback_id));
+            }
+            ERL_NIF_TERM pci = enif_make_new_map(env);
+            map_put(env, &pci, "slot", make_bin(env, slot));
+            map_put(env, &dev, "pci", pci);
+        }
+
+        char name_buf[64];
+        if (has_minor) {
+            snprintf(name_buf, sizeof(name_buf), "nvidia%llu", (unsigned long long)minor);
+            char dev_node[64];
+            snprintf(dev_node, sizeof(dev_node), "/dev/nvidia%llu", (unsigned long long)minor);
+            if (lstat(dev_node, &st) == 0) {
+                map_put(env, &dev, "device_path", make_bin(env, dev_node));
+                int dev_rw = (access(dev_node, R_OK | W_OK) == 0);
+                int ctl_rw = 0;
+                if (lstat("/dev/nvidiactl", &st) == 0) {
+                    ctl_rw = (access("/dev/nvidiactl", R_OK | W_OK) == 0);
+                } else {
+                    *warnings_list = enif_make_list_cell(
+                        env, make_bin(env, "missing_device_node:/dev/nvidiactl"), *warnings_list);
+                }
+                map_put(env, &dev, "accessible", enif_make_atom(env, (dev_rw && ctl_rw) ? "true" : "false"));
+            } else {
+                char wbuf[128];
+                if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", dev_node)) {
+                    *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+                }
+            }
+
+            /* Count active MIG instances only (empty mig/ dir must not claim MIG active). */
+            char mig_dir[128];
+            snprintf(mig_dir, sizeof(mig_dir), "/proc/driver/nvidia/capabilities/gpu%llu/mig",
+                     (unsigned long long)minor);
+            DIR *md = opendir(mig_dir);
+            if (md) {
+                unsigned int mig_cnt = 0;
+                struct dirent *ment;
+                while ((ment = readdir(md)) != NULL) {
+                    if (strncmp(ment->d_name, "gi", 2) == 0) mig_cnt++;
+                }
+                closedir(md);
+                if (mig_cnt > 0) {
+                    map_put_bin_key(env, &details, "nvidia.mig_active_instances", enif_make_uint(env, mig_cnt));
+                }
+            }
+        } else {
+            copy_str_bounded(name_buf, sizeof(name_buf), slot);
+        }
+
+        char ppath[PATH_MAX];
+        if (join_path(ppath, sizeof(ppath), gdir, "/power")) {
+            FILE *pf = fopen(ppath, "r");
+            if (pf) {
+                char pline[256];
+                while (fgets(pline, sizeof(pline), pf)) {
+                    char *colon = strchr(pline, ':');
+                    if (!colon) continue;
+                    *colon = '\0';
+                    char *k = pline;
+                    char *v = colon + 1;
+                    trim_inplace(k);
+                    trim_inplace(v);
+                    if (strcmp(k, "Runtime D3 status") == 0 && v[0] != '\0') {
+                        map_put_bin_key(env, &details, "nvidia.runtime_d3_status", make_bin(env, v));
+                        break;
+                    }
+                }
+                fclose(pf);
+            }
+        }
+
+        map_put(env, &dev, "name", make_bin(env, name_buf));
+        map_put(env, &dev, "vendor", make_bin(env, "NVIDIA"));
+        map_put(env, &dev, "family", make_bin(env, "nvidia"));
+        map_put(env, &dev, "kind", enif_make_atom(env, "discrete"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+        map_put(env, &dev, "memory_model", enif_make_atom(env, "dedicated"));
+        map_put(env, &dev, "driver", make_bin(env, "nvidia"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "priority", enif_make_uint(env, 10));
+        map_put(env, &dev, "state", enif_make_atom(env, excluded ? "offline" : "ready"));
+        if (model[0] != '\0') map_put(env, &dev, "model", make_bin(env, model));
+        if (drv_ver[0] != '\0') map_put(env, &dev, "driver_version", make_bin(env, drv_ver));
+
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "proc_nvidia"));
+        if (has_open_mod) map_put_bin_key(env, &details, "nvidia.open_kernel_module", enif_make_atom(env, open_mod ? "true" : "false"));
+        if (vbios[0] != '\0') map_put_bin_key(env, &details, "nvidia.vbios_version", make_bin(env, vbios));
+        if (bus_type[0] != '\0') map_put_bin_key(env, &details, "nvidia.bus_type", make_bin(env, bus_type));
+        if (dma_size[0] != '\0') map_put_bin_key(env, &details, "nvidia.dma_size", make_bin(env, dma_size));
+        if (firmware[0] != '\0') map_put_bin_key(env, &details, "nvidia.firmware_version", make_bin(env, firmware));
+        if (has_uvm) map_put_bin_key(env, &details, "nvidia.uvm_accessible", enif_make_atom(env, uvm_rw ? "true" : "false"));
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+/* ---------------- Probe 5: PCI GPU Fallback (VFIO / Unbound / Headless) ---------------- */
+
+static void probe_linux_pci_gpus(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/bus/pci/devices", "pci", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char pdir[PATH_MAX], vpath[PATH_MAX], cpath[PATH_MAX];
+        if (!join_path(pdir, sizeof(pdir), "/sys/bus/pci/devices/", ent->d_name)) continue;
+        if (!join_path(vpath, sizeof(vpath), pdir, "/vendor")) continue;
+        if (!join_path(cpath, sizeof(cpath), pdir, "/class")) continue;
+
+        uint64_t vid = 0, pclass = 0;
+        if (!read_file_u64_base(vpath, 0, &vid) || !read_file_u64_base(cpath, 0, &pclass)) continue;
+        uint16_t vid16 = (uint16_t)(vid & 0xffffu);
+        if (vid16 != 0x10deu && vid16 != 0x1002u && vid16 != 0x8086u) continue;
+        uint32_t base_sub = (uint32_t)((pclass >> 8) & 0xffffu);
+        if (base_sub != 0x0300u && base_sub != 0x0302u && base_sub != 0x0380u) continue;
+
+        char phys_dir[PATH_MAX];
+        if (!resolve_sysfs_realpath_buf(pdir, phys_dir, sizeof(phys_dir))) continue;
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM iommu = enif_make_list(env, 0);
+
+        char drv[128] = "";
+        read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
+
+        const char *state_atom = "ready";
+        if (drv[0] == '\0') {
+            state_atom = "unbound";
+        } else if (strcmp(drv, "vfio-pci") == 0 || strcmp(drv, "pci-stub") == 0) {
+            state_atom = "passthrough";
+        }
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 2));
+        map_put(env, &dev, "priority", enif_make_uint(env, 40));
+        map_put(env, &dev, "state", enif_make_atom(env, state_atom));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "pci"));
+
+        char rt_path[PATH_MAX], rt_buf[64];
+        if (join_path(rt_path, sizeof(rt_path), phys_dir, "/power/runtime_status") &&
+            read_file_str(rt_path, rt_buf, sizeof(rt_buf))) {
+            map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, rt_buf));
+        }
+
+        attach_pci_info(env, phys_dir, &dev);
+        attach_numa_node(env, phys_dir, &dev);
+        read_iommu_group_into_list(env, phys_dir, &iommu);
+
+        map_put(env, &dev, "iommu_groups", iommu);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
+    struct stat st;
+    if (stat("/sys", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "sysfs_unavailable"));
+    }
+
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    add_kernel_release(env, &root);
+
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+    int complete = 1;
+    char msm_render[64] = "";
+
+    probe_linux_drm(env, &devices, &warnings, &complete, msm_render, sizeof(msm_render));
+    probe_linux_kfd(env, &devices, &warnings, &complete);
+    probe_linux_mali_kbase(env, &devices, &warnings, &complete);
+    probe_linux_adreno_and_kgsl(env, msm_render, &devices, &warnings, &complete);
+    probe_linux_nvgpu(env, &devices, &warnings, &complete);
+    probe_linux_nvidia_proc(env, &devices, &warnings, &complete);
+    probe_linux_pci_gpus(env, &devices, &warnings, &complete);
+
+    map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
+    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "raw_devices", devices);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __linux__ */
+
+/* ---------------- NIF Entrypoints ---------------- */
+
+static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return enif_make_atom(env, "true");
+}
+
+static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+#if defined(__APPLE__)
+    return probe_macos(env);
+#elif defined(__linux__)
+    return probe_linux(env);
+#else
+    return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "unsupported_os"));
+#endif
+}
+
+static ErlNifFunc nif_funcs[] = {
+    {"is_loaded", 0, nif_is_loaded, 0},
+    {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND}
+};
+
+ERL_NIF_INIT(silico_gpu_nif, nif_funcs, NULL, NULL, NULL, NULL)
