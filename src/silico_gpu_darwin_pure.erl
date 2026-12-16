@@ -142,7 +142,8 @@ parse_ioreg_gpu_parents(Bin) when is_binary(Bin) ->
         fun(#{entry_name := EntryName, class_name := ClassName, reg_id := RegId, props := PropsBin}, Acc) ->
             Info0 = maybe_put(#{}, class_name, ClassName),
             Info1 = maybe_put(Info0, name, extract_data_string_prop(PropsBin, <<"name">>)),
-            Info2 = maybe_put(Info1, compatible, extract_data_string_prop(PropsBin, <<"compatible">>)),
+            Info1b = maybe_put(Info1, model, extract_data_string_prop(PropsBin, <<"model">>)),
+            Info2 = maybe_put(Info1b, compatible, extract_data_string_prop(PropsBin, <<"compatible">>)),
             Info3 =
                 case extract_raw_data_bytes(PropsBin, <<"perf-states">>) of
                     undefined ->
@@ -154,26 +155,32 @@ parse_ioreg_gpu_parents(Bin) when is_binary(Bin) ->
                         end
                 end,
             ParentPci = extract_parent_pci(PropsBin),
-            IsBuiltinIntel =
+            IsIntel =
                 case ParentPci of
-                    #{vendor_id := 16#8086} -> binary:match(PropsBin, <<"\"built-in\" = ">>) =/= nomatch;
+                    #{vendor_id := 16#8086} -> true;
                     _ -> false
                 end,
             ParentVram =
-                case IsBuiltinIntel of
+                case IsIntel of
                     true -> undefined;
                     false -> extract_parent_vram_bytes(PropsBin)
                 end,
+            ParentTunnelled =
+                case extract_bool_prop(PropsBin, <<"IOPCITunnelled">>) of
+                    true -> true;
+                    _ -> undefined
+                end,
             Info4 = maybe_put(Info3, pci, ParentPci),
             Info5 = maybe_put(Info4, vram_bytes, ParentVram),
+            Info6 = maybe_put(Info5, pci_tunnelled, ParentTunnelled),
             Acc1 =
                 case RegId of
                     undefined -> Acc;
-                    _ -> Acc#{{reg_id, RegId} => Info5}
+                    _ -> Acc#{{reg_id, RegId} => Info6}
                 end,
             case EntryName of
                 <<>> -> Acc1;
-                _ -> Acc1#{{seg, EntryName} => Info5}
+                _ -> Acc1#{{seg, EntryName} => Info6}
             end
         end,
         #{},
@@ -243,11 +250,13 @@ parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) 
                 true ->
                     ParentProps = lookup_parent_props(ParentInfo, ParentMap),
                     ParentPropName = maps:get(name, ParentProps, undefined),
+                    ParentModel = maps:get(model, ParentProps, undefined),
                     ParentCompat = maps:get(compatible, ParentProps, undefined),
                     ParentClass = maps:get(class_name, ParentProps, undefined),
                     ParentPci = maps:get(pci, ParentProps, undefined),
                     ParentVram = maps:get(vram_bytes, ParentProps, undefined),
                     ParentPerf = maps:get(perf_states, ParentProps, undefined),
+                    ParentTunnelled = maps:get(pci_tunnelled, ParentProps, undefined),
                     ParentBareName =
                         case ParentInfo of
                             {ParentSeg, _} ->
@@ -261,7 +270,7 @@ parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) 
 
                     Drv = extract_quoted_prop(PropsBin, <<"CFBundleIdentifier">>),
                     DrvVer = extract_quoted_prop(PropsBin, <<"IOSourceVersion">>),
-                    Model = extract_data_string_prop(PropsBin, <<"model">>),
+                    Model = first_nonempty([extract_data_string_prop(PropsBin, <<"model">>), ParentModel]),
                     MatchName = extract_quoted_prop(PropsBin, <<"IONameMatched">>),
                     MetalName = extract_quoted_prop(PropsBin, <<"MetalPluginName">>),
                     MetalClass = extract_quoted_prop(PropsBin, <<"MetalPluginClassName">>),
@@ -298,11 +307,12 @@ parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) 
                     Details6 = maybe_put(Details5, <<"iokit.gpu_var">>, GpuVar),
                     Details7 = maybe_put(Details6, <<"iokit.num_mgpus">>, NumMgpus),
                     Details8 = maybe_put(Details7, <<"iokit.num_gps">>, NumGps),
+                    Details8b = maybe_put(Details8, <<"iokit.pci_tunnelled">>, ParentTunnelled),
 
                     {MinK, MaxK, Details9} =
                         case ParentPerf of
-                            {Min, Max} -> {Min, Max, Details8#{<<"pmgr.freq_source">> => <<"perf-states">>}};
-                            undefined -> {undefined, undefined, Details8}
+                            {Min, Max} -> {Min, Max, Details8b#{<<"pmgr.freq_source">> => <<"perf-states">>}};
+                            undefined -> {undefined, undefined, Details8b}
                         end,
 
                     Name = first_nonempty([ParentPropName, ParentBareName, strip_at_location(EntryName), <<"gpu">>]),
@@ -334,7 +344,7 @@ is_accelerator_class(<<"AGXAccelerator", _/binary>>) -> true;
 is_accelerator_class(<<"AppleParavirtGPU">>) -> true;
 is_accelerator_class(<<"AMDRadeon", _/binary>>) -> true;
 is_accelerator_class(<<"Intel", _/binary>>) -> true;
-is_accelerator_class(<<"NVDA", _/binary>>) -> true;
+is_accelerator_class(<<"nvAccelerator", _/binary>>) -> true;
 is_accelerator_class(<<"IOAccelerator", _/binary>>) -> true;
 is_accelerator_class(_) -> false.
 

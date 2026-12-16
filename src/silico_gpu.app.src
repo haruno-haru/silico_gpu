@@ -1,6 +1,6 @@
 {application, silico_gpu, [
     {description, "Read-only GPU discovery, memory model, compute/graphics roles, PCIe geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."},
-    {vsn, "0.1.0"},
+    {vsn, "0.1.1"},
     {registered, []},
     {applications, [kernel, stdlib]},
     {env, []},

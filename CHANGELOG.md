@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-16
+
+### Fixed
+- AMD APU vs discrete GPU classification: replace inverted `smartshift_apu_power` check with zero-wake kernel-verified ladder (`board_info` stat, `uma/carveout`, `hwmon/in1_label == "vddnb"`, Linux `>= 6.7` absence of `board_info`, and KFD unified-memory fallback) while preserving raw `amdgpu.vram_total_bytes` / `kfd.local_mem_bytes` in `details` and excluding phantom `amdgpu_xcp*` nodes.
+- Intel `i915` / `xe` sysfs accuracy and zero-wake safety: read `i915` `gt/gtN/rps_*` and backport `lmem_total_bytes` from `/sys/class/drm/<card>/`, pick render GT for `xe` and gate both `rp0_freq` and `act_freq` on `!is_suspended`, drop PVC-only `tile0/memory/freq0`, and replace the `0x0380` class rule with `hwmon` + PCI root-complex bus-0 classification (`0x0380` integrated Intel GPUs now report `[:compute, :graphics]`).
+- NVIDIA / Nova / Jetson support: fix Jetson platform driver path to `/sys/bus/platform/drivers/gk20a`, promote `auxiliary` bus `nova-drm` devices to parent PCI, recognize PCI zero-FB integrated GPUs (Thor / GB10), GH200/GB200/GR100 C2C coherence, `numa_status`, and Optimus `0x0302` graphics+compute roles, strip `"N/A"` / `"??."` placeholders, and exclude Orin `nv_platform`.
+- macOS IOKit fixes: match legacy `nvAccelerator` instead of `NVDA*`, read parent `IOPCIDevice` `"model"` fallback and `"IOPCITunnelled"`, and stop skipping discrete AMD VRAM on `"built-in"` (skip only Intel `0x8086`).
+- Linux DRM virtual/display exclusions: filter `faux` subsystem and `vgem`/`vkms`/`tegra_drm`/`omapdrm`/`loongson`, fix driver-name typos (`sti`, `mali-dp`, `atmel-hlcdc-display-controller`, `fsl-dcu`, `stm32-display`, `hibmc-drm`), and inspect zero-wake `virtio_gpu` `features` bitstring for 3D capability.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

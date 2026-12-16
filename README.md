@@ -80,7 +80,7 @@ iex> Silico.GPU.probe()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_gpu, "~> 0.1.0"}]
+  [{:silico_gpu, "~> 0.1.1"}]
 end
 ```
 
@@ -98,7 +98,7 @@ json = Jason.encode!(snap)                              # also supports Elixir 1
 
 ```erlang
 %% rebar.config
-{deps, [{silico_gpu, "0.1.0"}]}.
+{deps, [{silico_gpu, "0.1.1"}]}.
 ```
 
 ```erlang
@@ -170,8 +170,8 @@ NIF opt-out precedence (highest to lowest):
 ## Platform Support
 
 - **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`).
-- **Supported Linux discovery paths**: `/sys/class/drm` (`amdgpu`, `i915`, `xe`, `nouveau`, `nova`, `asahi`, `panthor`, `panfrost`, `lima`, `v3d`, `vc4`, `etnaviv`, `powervr`, `virtio-gpu`, `vmwgfx`, and generic render-capable platform GPUs), `/sys/class/kfd` (AMD KFD in-RAM topology), `/proc/driver/nvidia` (including container environments), Arm `mali_kbase` (`/dev/mali*`), Qualcomm `adreno`/`kgsl`, NVIDIA Jetson `nvgpu`, and PCI GPU discovery (`vfio-pci` passthrough and unbound physical GPUs).
-- **Supported macOS discovery paths**: pure `IOKit` `IOAccelerator` discovery (`AGXAccelerator*` with parent `sgx` DVFS clocks, `AMDRadeon*`, `Intel*`, `NVDA*`, and `AppleParavirtGPU`).
+- **Supported Linux discovery paths**: `/sys/class/drm` (`amdgpu`, `i915`, `xe`, `nouveau`, `nova`, `asahi`, `panthor`, `panfrost`, `lima`, `v3d`, `vc4`, `etnaviv`, `powervr`, `virtio-gpu`, `vmwgfx`, and generic render-capable platform GPUs), `/sys/class/kfd` (AMD KFD in-RAM topology), `/proc/driver/nvidia` (including container environments), Arm `mali_kbase` (`/dev/mali*`), Qualcomm `adreno`/`kgsl`, NVIDIA Jetson `gk20a` (`nvgpu`), and PCI GPU discovery (`vfio-pci` passthrough and unbound physical GPUs).
+- **Supported macOS discovery paths**: pure `IOKit` `IOAccelerator` discovery (`AGXAccelerator*` with parent `sgx` DVFS clocks, `AMDRadeon*`, `Intel*`, `nvAccelerator`, and `AppleParavirtGPU`).
 
 ## License
 

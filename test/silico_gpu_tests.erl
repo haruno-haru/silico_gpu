@@ -234,15 +234,15 @@ multi_gpu_merge_dedup_and_roles_test() ->
                 pci => #{slot => <<"0000:00:06.0">>, vendor_id => 16#10de, device_id => 16#2684, pci_class => 16#030000},
                 details => #{<<"linux.subsystem">> => <<"pci">>}
             },
-            %% Unbound Intel integrated GPU (Phase 2)
+            %% Unbound Intel integrated GPU (Phase 2, root-complex integrated 00:02.0)
             #{
-                id => <<"/sys/devices/pci0000:00/0000:00:07.0">>,
-                name => <<"0000:00:07.0">>,
+                id => <<"/sys/devices/pci0000:00/0000:00:02.0">>,
+                name => <<"0000:00:02.0">>,
                 bus => pci,
                 phase => 2,
                 priority => 40,
                 state => unbound,
-                pci => #{slot => <<"0000:00:07.0">>, vendor_id => 16#8086, device_id => 16#a780, pci_class => 16#030000},
+                pci => #{slot => <<"0000:00:02.0">>, vendor_id => 16#8086, device_id => 16#a780, pci_class => 16#030000},
                 details => #{<<"linux.subsystem">> => <<"pci">>}
             }
         ]
@@ -252,7 +252,7 @@ multi_gpu_merge_dedup_and_roles_test() ->
     Devs = maps:get(devices, Snap),
     ?assertEqual(5, length(Devs)),
 
-    [L4, Instinct, Apu, Vfio, IntelUnbound] = Devs,
+    [IntelUnbound, L4, Instinct, Apu, Vfio] = Devs,
 
     %% L4 merged cleanly: /dev/nvidia0 primary, DRM nodes in details, compute-only (0x030200), link widths sanitized
     ?assertEqual(<<"nvidia0">>, maps:get(name, L4)),
@@ -509,6 +509,350 @@ nif_disable_precedence_test() ->
     ?assertEqual(true, silico_gpu_nif:resolve_nif_disabled(#{no_nif => "1"}, true)),
     ?assertEqual(false, silico_gpu_nif:resolve_nif_disabled(#{no_nif => "0", pure_erlang => "1"}, false)),
     ?assertEqual(true, silico_gpu_nif:resolve_nif_disabled(#{pure_erlang => "yes"}, true)).
+
+amdgpu_apu_detection_test() ->
+    %% 1. Kernel release parser & filesystem detection (board_info, uma/carveout, smartshift/pcie_bw, hwmon vddnb)
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"6.6.89-custom">>, 6, 7)),
+    ?assertEqual(true, silico_gpu_linux_pure:kernel_release_at_least(<<"6.7.0">>, 6, 7)),
+    ?assertEqual(true, silico_gpu_linux_pure:kernel_release_at_least(<<"7.0.0-30-generic">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(undefined, 6, 7)),
+
+    TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_amd_apu_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    DirExplicitApu = filename:join(TmpRoot, "explicit_apu"),
+    DirExplicitDgpu = filename:join(TmpRoot, "explicit_dgpu"),
+    DirBoardInfoDgpu = filename:join(TmpRoot, "board_info_dgpu"),
+    DirUmaApu = filename:join(TmpRoot, "uma_apu"),
+    DirSmartshiftDgpu = filename:join(TmpRoot, "smartshift_dgpu"),
+    DirPcieBwDgpu = filename:join(TmpRoot, "pcie_bw_dgpu"),
+    DirHwmonApu = filename:join(TmpRoot, "hwmon_apu"),
+    DirHwmonWrongName = filename:join(TmpRoot, "hwmon_wrong_name"),
+    DirEmpty = filename:join(TmpRoot, "empty"),
+    ok = filelib:ensure_dir(filename:join([DirExplicitApu, "x"])),
+    ok = filelib:ensure_dir(filename:join([DirExplicitDgpu, "hwmon", "hwmon0", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirBoardInfoDgpu, "x"])),
+    ok = filelib:ensure_dir(filename:join([DirUmaApu, "uma", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirSmartshiftDgpu, "x"])),
+    ok = filelib:ensure_dir(filename:join([DirPcieBwDgpu, "x"])),
+    ok = filelib:ensure_dir(filename:join([DirHwmonApu, "hwmon", "hwmon6", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirHwmonWrongName, "hwmon", "hwmon2", "x"])),
+    ok = filelib:ensure_dir(filename:join(DirEmpty, "x")),
+    try
+        ok = file:write_file(filename:join(DirExplicitApu, "apu"), <<"1\n">>),
+        ok = file:write_file(filename:join(DirExplicitDgpu, "apu"), <<"0\n">>),
+        ok = file:write_file(filename:join([DirExplicitDgpu, "hwmon", "hwmon0", "name"]), <<"amdgpu\n">>),
+        ok = file:write_file(filename:join([DirExplicitDgpu, "hwmon", "hwmon0", "in1_label"]), <<"vddnb\n">>),
+        ok = file:write_file(filename:join(DirBoardInfoDgpu, "board_info"), <<"type : cem\n">>),
+        ok = file:write_file(filename:join([DirUmaApu, "uma", "carveout"]), <<"1\n">>),
+        ok = file:write_file(filename:join(DirSmartshiftDgpu, "smartshift_apu_power"), <<"0%\n">>),
+        ok = file:write_file(filename:join(DirPcieBwDgpu, "pcie_bw"), <<"0 0 256\n">>),
+        ok = file:write_file(filename:join([DirHwmonApu, "hwmon", "hwmon6", "name"]), <<"amdgpu\n">>),
+        ok = file:write_file(filename:join([DirHwmonApu, "hwmon", "hwmon6", "in1_label"]), <<"vddnb\n">>),
+        ok = file:write_file(filename:join([DirHwmonWrongName, "hwmon", "hwmon2", "name"]), <<"other\n">>),
+        ok = file:write_file(filename:join([DirHwmonWrongName, "hwmon", "hwmon2", "in1_label"]), <<"vddnb\n">>),
+
+        ?assertEqual(true, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirExplicitApu, false)),
+        ?assertEqual(false, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirExplicitDgpu, true)),
+        %% board_info present proves dGPU even on kernel >= 6.7
+        ?assertEqual(false, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirBoardInfoDgpu, true)),
+        ?assertEqual(true, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirUmaApu, false)),
+        %% smartshift_apu_power and pcie_bw prove dGPU (never on APUs)
+        ?assertEqual(false, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirSmartshiftDgpu, true)),
+        ?assertEqual(false, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirPcieBwDgpu, true)),
+        ?assertEqual(true, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirHwmonApu, false)),
+        ?assertEqual(undefined, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirHwmonWrongName, false)),
+        %% Absence of board_info proves APU on kernel >= 6.7, undefined on <= 6.6
+        ?assertEqual(undefined, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirEmpty, false)),
+        ?assertEqual(true, silico_gpu_linux_pure:detect_amdgpu_is_apu(DirEmpty, true))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end,
+
+    %% 2. Split-CRAT AMD APU (kfd cpu_cores_count = 0, hwmon vddnb -> amdgpu.is_apu = true)
+    RawSplitApu = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:08.1/0000:04:00.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                phase => 1,
+                priority => 20,
+                driver => <<"amdgpu">>,
+                state => ready,
+                device_path => <<"/dev/dri/renderD128">>,
+                accessible => true,
+                vram_bytes => 2147483648,
+                pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#1002, device_id => 16#164e, pci_class => 16#030000},
+                details => #{
+                    <<"amdgpu.is_apu">> => true,
+                    <<"amdgpu.vram_total_bytes">> => 2147483648,
+                    <<"amdgpu.gtt_total_bytes">> => 48331718656
+                }
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:08.1/0000:04:00.0">>,
+                name => <<"kfd1">>,
+                vendor => <<"AMD">>,
+                family => <<"amdgpu">>,
+                architecture => <<"gfx1036">>,
+                compute_units => 2,
+                max_freq_khz => 2200000,
+                vram_bytes => 48331718656,
+                bus => pci,
+                driver => <<"amdgpu">>,
+                phase => 1,
+                priority => 30,
+                state => ready,
+                details => #{<<"kfd.node">> => 1, <<"kfd.local_mem_bytes">> => 48331718656}
+            }
+        ]
+    },
+    #{devices := [SplitApu]} = silico_gpu:normalize_raw(RawSplitApu, nif),
+    ?assertEqual(integrated, maps:get(kind, SplitApu)),
+    ?assertEqual(unified, maps:get(memory_model, SplitApu)),
+    ?assertNot(maps:is_key(vram_bytes, SplitApu)),
+    ?assertEqual(2147483648, maps:get(<<"amdgpu.vram_total_bytes">>, maps:get(details, SplitApu))),
+    ?assertEqual(48331718656, maps:get(<<"amdgpu.gtt_total_bytes">>, maps:get(details, SplitApu))),
+    ?assertEqual(48331718656, maps:get(<<"kfd.local_mem_bytes">>, maps:get(details, SplitApu))),
+
+    %% 3. Split-CRAT AMD APU without hwmon (kfd.local_mem_bytes > amdgpu.vram_total_bytes fallback)
+    RawNoHwmonApu = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:08.1/0000:04:00.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                phase => 1,
+                priority => 20,
+                driver => <<"amdgpu">>,
+                state => ready,
+                vram_bytes => 2147483648,
+                pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#1002, device_id => 16#164e, pci_class => 16#030000},
+                details => #{<<"amdgpu.vram_total_bytes">> => 2147483648}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:08.1/0000:04:00.0">>,
+                name => <<"kfd1">>,
+                vendor => <<"AMD">>,
+                family => <<"amdgpu">>,
+                bus => pci,
+                driver => <<"amdgpu">>,
+                phase => 1,
+                priority => 30,
+                state => ready,
+                details => #{<<"kfd.node">> => 1, <<"kfd.local_mem_bytes">> => 48331718656}
+            }
+        ]
+    },
+    #{devices := [NoHwmonApu]} = silico_gpu:normalize_raw(RawNoHwmonApu, nif),
+    ?assertEqual(integrated, maps:get(kind, NoHwmonApu)),
+    ?assertEqual(unified, maps:get(memory_model, NoHwmonApu)),
+    ?assertNot(maps:is_key(vram_bytes, NoHwmonApu)),
+
+    %% 4. Explicit amdgpu.is_apu = false forces discrete + dedicated even with larger KFD mem
+    RawExplicitDgpu = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:03:00.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                phase => 1,
+                priority => 20,
+                driver => <<"amdgpu">>,
+                state => ready,
+                vram_bytes => 25769803776,
+                pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#1002, device_id => 16#744c, pci_class => 16#030000},
+                details => #{
+                    <<"amdgpu.is_apu">> => false,
+                    <<"amdgpu.vram_total_bytes">> => 25769803776,
+                    <<"kfd.local_mem_bytes">> => 51539607552
+                }
+            }
+        ]
+    },
+    #{devices := [ExplicitDgpu]} = silico_gpu:normalize_raw(RawExplicitDgpu, nif),
+    ?assertEqual(discrete, maps:get(kind, ExplicitDgpu)),
+    ?assertEqual(dedicated, maps:get(memory_model, ExplicitDgpu)),
+    ?assertEqual(25769803776, maps:get(vram_bytes, ExplicitDgpu)),
+
+    %% 5. Partitioned AMD dGPU (kfd.local_mem_bytes < amdgpu.vram_total_bytes) remains discrete + dedicated
+    RawPartDgpu = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:03:00.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                phase => 1,
+                priority => 20,
+                driver => <<"amdgpu">>,
+                state => ready,
+                vram_bytes => 206158430208,
+                pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#1002, device_id => 16#74a1, pci_class => 16#038000},
+                details => #{
+                    <<"amdgpu.vram_total_bytes">> => 206158430208,
+                    <<"kfd.local_mem_bytes">> => 25769803776
+                }
+            }
+        ]
+    },
+    #{devices := [PartDgpu]} = silico_gpu:normalize_raw(RawPartDgpu, nif),
+    ?assertEqual(discrete, maps:get(kind, PartDgpu)),
+    ?assertEqual(dedicated, maps:get(memory_model, PartDgpu)),
+    ?assertEqual(206158430208, maps:get(vram_bytes, PartDgpu)).
+
+intel_nvidia_macos_and_phantom_drm_test() ->
+    %% 1. Intel non-primary iGPU (0x038000 at 0000:00:02.0) MUST stay integrated + [compute, graphics]
+    %%    Intel Arc dGPU (0x030000 behind PCIe bridge or intel.is_discrete=true) MUST be discrete + dedicated
+    RawIntel = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                driver => <<"i915">>,
+                state => ready,
+                pci => #{slot => <<"0000:00:02.0">>, vendor_id => 16#8086, device_id => 16#a780, pci_class => 16#038000},
+                details => #{}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0/0000:03:00.0">>,
+                name => <<"renderD129">>,
+                bus => pci,
+                driver => <<"xe">>,
+                state => ready,
+                pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#8086, device_id => 16#56a0, pci_class => 16#030000},
+                details => #{<<"intel.is_discrete">> => true}
+            }
+        ]
+    },
+    #{devices := [IntelDgpu, IntelIgpu]} = silico_gpu:normalize_raw(RawIntel, nif),
+    ?assertEqual(discrete, maps:get(kind, IntelDgpu)),
+    ?assertEqual(dedicated, maps:get(memory_model, IntelDgpu)),
+    ?assertEqual([compute, graphics], maps:get(roles, IntelDgpu)),
+    ?assertNot(maps:is_key(vram_bytes, IntelDgpu)),
+    ?assertEqual(integrated, maps:get(kind, IntelIgpu)),
+    ?assertEqual(unified, maps:get(memory_model, IntelIgpu)),
+    ?assertEqual([compute, graphics], maps:get(roles, IntelIgpu)),
+
+    %% 2. NVIDIA PCI zero-FB iGPU (Thor 0x2b00), GH200 C2C (0x2342), Optimus 0x0302 laptop, nova-core & gk20a
+    RawNvidia = #{
+        os => linux,
+        arch => aarch64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:01:00.0">>,
+                name => <<"nvidia0">>,
+                bus => pci,
+                driver => <<"nvidia">>,
+                state => ready,
+                pci => #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b00, pci_class => 16#030000},
+                details => #{<<"nvidia.has_devfreq">> => true}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:02:00.0">>,
+                name => <<"nvidia1">>,
+                bus => pci,
+                driver => <<"nvidia">>,
+                model => <<"NVIDIA GH200 480GB">>,
+                state => ready,
+                pci => #{slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2342, pci_class => 16#030200},
+                details => #{<<"nvidia.numa">> => true}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:03:00.0">>,
+                name => <<"nvidia2">>,
+                bus => pci,
+                driver => <<"nvidia">>,
+                model => <<"NVIDIA GeForce RTX 4090 Laptop GPU">>,
+                state => ready,
+                pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#10de, device_id => 16#2757, pci_class => 16#030200},
+                details => #{}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:04:00.0">>,
+                name => <<"renderD128">>,
+                bus => pci,
+                driver => <<"nova-core">>,
+                state => ready,
+                pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#10de, device_id => 16#2684, pci_class => 16#030000},
+                details => #{}
+            }
+        ]
+    },
+    #{devices := [Thor, Gh200, Optimus, Nova]} = silico_gpu:normalize_raw(RawNvidia, nif),
+    ?assertEqual(integrated, maps:get(kind, Thor)),
+    ?assertEqual(unified, maps:get(memory_model, Thor)),
+    ?assertNot(maps:is_key(vram_bytes, Thor)),
+    ?assertEqual(discrete, maps:get(kind, Gh200)),
+    ?assertEqual([compute], maps:get(roles, Gh200)),
+    ?assertEqual(true, maps:get(<<"nvidia.c2c_coherent">>, maps:get(details, Gh200))),
+    ?assertEqual(true, maps:get(<<"nvidia.numa">>, maps:get(details, Gh200))),
+    ?assertEqual([compute, graphics], maps:get(roles, Optimus)),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, Nova)),
+    ?assertEqual(<<"nvidia">>, maps:get(family, Nova)),
+
+    %% 3. NVIDIA placeholder stripping (N/A and ??.??.??.??.??)
+    InfoPlaceholders = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "Model: \t\t N/A\n"
+        "Video BIOS: \t ??.??.??.??.??\n"
+        "GPU Firmware: \t N/A\n"
+        "Bus Location: \t 0000:01:00.0\n"
+    >>),
+    ?assertNot(maps:is_key(model, InfoPlaceholders)),
+    ?assertNot(maps:is_key(vbios, InfoPlaceholders)),
+    ?assertNot(maps:is_key(firmware, InfoPlaceholders)),
+
+    %% 4. Linux DRM phantom device exclusions (vgem/vkms/faux/amdgpu_xcp/omapdrm/loongson/nv_platform/tegra_drm)
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/platform/vgem", "platform")),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/platform/vkms", "platform")),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/faux/vgem", "faux")),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/platform/amdgpu_xcp.1", "platform")),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/platform/amdgpu_xcp_2", "platform")),
+    ?assertEqual(false, silico_gpu_linux_pure:is_excluded_drm_phys("/sys/devices/pci0000:00/0000:04:00.0", "pci")),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_driver(<<"omapdrm">>)),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_driver(<<"loongson">>)),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_driver(<<"nv_platform">>)),
+    ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_driver(<<"tegra_drm">>)),
+
+    %% 5. macOS IOKit nvAccelerator, parent model fallback, and IOPCITunnelled eGPU
+    MacParents = silico_gpu_darwin_pure:parse_ioreg_gpu_parents(<<
+        "+-o GFX0@0  <class IOPCIDevice, id 0x100000300, registered, matched, active, busy 0 (0 ms), retain 10>\n"
+        "  {\n"
+        "    \"name\" = <\"display\">\n"
+        "    \"model\" = <\"NVIDIA GeForce GT 750M\">\n"
+        "    \"vendor-id\" = <de100000>\n"
+        "    \"device-id\" = <e90f0000>\n"
+        "    \"class-code\" = <00000300>\n"
+        "    \"VRAM,totalsize\" = <0000008000000000>\n"
+        "    \"IOPCITunnelled\" = Yes\n"
+        "  }\n"
+    >>),
+    MacDevs = silico_gpu_darwin_pure:parse_ioreg_accelerators(<<
+        "+-o Root  <class IORegistryEntry, id 0x100000100, retain 10>\n"
+        "  +-o MacBookPro  <class IOPlatformExpertDevice, id 0x100000101, registered, matched, active, busy 0 (0 ms), retain 10>\n"
+        "    +-o GFX0@0  <class IOPCIDevice, id 0x100000300, registered, matched, active, busy 0 (0 ms), retain 10>\n"
+        "      +-o nvAccelerator  <class nvAccelerator, id 0x100000301, registered, matched, active, busy 0 (0 ms), retain 10>\n"
+        "        {\n"
+        "          \"IOClass\" = \"nvAccelerator\"\n"
+        "          \"IOMatchCategory\" = \"IOAccelerator\"\n"
+        "          \"IOProviderClass\" = \"IOPCIDevice\"\n"
+        "        }\n"
+    >>, MacParents),
+    #{devices := [MacNv]} = silico_gpu:normalize_raw(#{os => macos, arch => x86_64, raw_devices => MacDevs}, pure_erlang),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, MacNv)),
+    ?assertEqual(<<"nvidia">>, maps:get(family, MacNv)),
+    ?assertEqual(<<"NVIDIA GeForce GT 750M">>, maps:get(model, MacNv)),
+    ?assertEqual(2147483648, maps:get(vram_bytes, MacNv)),
+    ?assertEqual(true, maps:get(<<"iokit.pci_tunnelled">>, maps:get(details, MacNv))).
 
 nested_symlink_realpath_test() ->
     TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_symlink_" ++ integer_to_list(erlang:unique_integer([positive]))),

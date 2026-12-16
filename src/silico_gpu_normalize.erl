@@ -256,6 +256,7 @@ normalize_device(Raw) ->
     Model = opt_nonempty_bin(maps:get(model, Raw, undefined)),
     Kind = pick_known_atom(normalize_kind(maps:get(kind, Raw, unknown)), InfKind),
     MemoryModel = pick_known_atom(normalize_memory_model(maps:get(memory_model, Raw, unknown)), InfMem),
+    Details1 = maybe_tag_nvidia_c2c(Family, Pci, Details),
 
     RawRoles = normalize_roles(maps:get(roles, Raw, [])),
     Roles =
@@ -317,7 +318,7 @@ normalize_device(Raw) ->
         numa_node => opt_non_neg_int(maps:get(numa_node, Raw, undefined)),
         iommu_groups => IommuGroups,
         pci => Pci,
-        details => Details
+        details => Details1
     }).
 
 normalize_kind(integrated) -> integrated;
@@ -356,14 +357,25 @@ classify_gpu(Raw, Bus, Pci, Driver, Details) ->
     IoClass = maps:get(<<"iokit.class">>, Details, undefined),
     DtCompat = maps:get(<<"dt.compatible">>, Details, undefined),
     AcpiHid = maps:get(<<"acpi.hid">>, Details, undefined),
-    KfdCpuCores = maps:get(<<"kfd.cpu_cores_count">>, Details, 0),
-    AmdApuHint = maps:get(<<"amdgpu.is_apu">>, Details, false) =:= true orelse
-        (is_integer(KfdCpuCores) andalso KfdCpuCores > 0),
+    AmdApuHint =
+        case maps:get(<<"amdgpu.is_apu">>, Details, undefined) of
+            true ->
+                true;
+            false ->
+                false;
+            _ ->
+                KfdCpuCores = maps:get(<<"kfd.cpu_cores_count">>, Details, 0),
+                DrmVram = maps:get(<<"amdgpu.vram_total_bytes">>, Details, 0),
+                KfdLocalMem = maps:get(<<"kfd.local_mem_bytes">>, Details, 0),
+                (is_integer(KfdCpuCores) andalso KfdCpuCores > 0) orelse
+                    (is_integer(DrmVram) andalso DrmVram > 0 andalso
+                     is_integer(KfdLocalMem) andalso KfdLocalMem > DrmVram)
+        end,
 
     {Vendor, Family} = classify_vendor_family(IoClass, Pci, Driver, DtCompat, AcpiHid),
     Kind = classify_kind(IoClass, Bus, Pci, Driver, Family, AmdApuHint, Raw, Details),
     Mem = classify_memory_model(Kind, Family, Pci, Raw, Details),
-    Roles = classify_roles(Pci, Driver, Family, Kind),
+    Roles = classify_roles(Pci, Driver, Family, Kind, opt_nonempty_bin(maps:get(model, Raw, undefined))),
     {Vendor, Family, Kind, Mem, Roles}.
 
 classify_vendor_family(<<"AppleParavirtGPU">>, _Pci, _Drv, _Dt, _Acpi) ->
@@ -374,7 +386,7 @@ classify_vendor_family(<<"AMDRadeon", _/binary>>, _Pci, _Drv, _Dt, _Acpi) ->
     {<<"AMD">>, <<"amdgpu">>};
 classify_vendor_family(<<"Intel", _/binary>>, _Pci, _Drv, _Dt, _Acpi) ->
     {<<"Intel">>, <<"intel-gpu">>};
-classify_vendor_family(<<"NVDA", _/binary>>, _Pci, _Drv, _Dt, _Acpi) ->
+classify_vendor_family(<<"nvAccelerator", _/binary>>, _Pci, _Drv, _Dt, _Acpi) ->
     {<<"NVIDIA">>, <<"nvidia">>};
 classify_vendor_family(_IoClass, Pci, Driver, DtCompat, AcpiHid) ->
     case classify_by_driver(Driver) of
@@ -392,6 +404,13 @@ classify_vendor_family(_IoClass, Pci, Driver, DtCompat, AcpiHid) ->
 classify_by_driver(<<"nvidia">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
 classify_by_driver(<<"nouveau">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
 classify_by_driver(<<"nova">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"NovaCore">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"nova-core">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"nova_core">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"nova_drm">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"Nova.Nova">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"nova-drm.nova-drm">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
+classify_by_driver(<<"gk20a">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
 classify_by_driver(<<"nvgpu">>) -> {ok, {<<"NVIDIA">>, <<"nvidia">>}};
 classify_by_driver(<<"amdgpu">>) -> {ok, {<<"AMD">>, <<"amdgpu">>}};
 classify_by_driver(<<"radeon">>) -> {ok, {<<"AMD">>, <<"amdgpu">>}};
@@ -455,33 +474,73 @@ classify_kind(_Io, virtual, _Pci, _Drv, _Fam, _Apu, _Raw, _Details) ->
     virtual;
 classify_kind(_Io, soc, _Pci, _Drv, _Fam, _Apu, _Raw, _Details) ->
     integrated;
-classify_kind(_Io, pci, Pci, _Drv, <<"nvidia">>, _Apu, _Raw, _Details) ->
-    case Pci of
-        _ -> discrete
+classify_kind(_Io, pci, Pci, _Drv, <<"nvidia">>, _Apu, _Raw, Details) ->
+    IsZeroFbIgpu =
+        is_nvidia_pci_igpu_id(Pci) orelse
+            maps:get(<<"nvidia.tegra_igpu">>, Details, false) =:= true orelse
+            maps:get(<<"nvidia.has_devfreq">>, Details, false) =:= true,
+    case IsZeroFbIgpu of
+        true -> integrated;
+        false -> discrete
     end;
-classify_kind(_Io, pci, Pci, _Drv, <<"amdgpu">>, true, _Raw, _Details) ->
-    case Pci of
-        #{pci_class := C} when (C bsr 8) =:= 16#0380 -> discrete;
-        _ -> integrated
-    end;
+classify_kind(_Io, pci, _Pci, _Drv, <<"amdgpu">>, true, _Raw, _Details) ->
+    integrated;
 classify_kind(_Io, pci, _Pci, _Drv, <<"amdgpu">>, false, _Raw, _Details) ->
     discrete;
 classify_kind(_Io, pci, Pci, _Drv, <<"intel-gpu">>, _Apu, Raw, Details) ->
-    HasLmem = opt_pos_int(maps:get(vram_bytes, Raw, undefined)) =/= undefined orelse
-        maps:get(<<"xe.has_vram">>, Details, false) =:= true,
-    IsDcClass =
-        case Pci of
-            #{pci_class := C} when (C bsr 8) =:= 16#0380 -> true;
-            _ -> false
-        end,
-    case HasLmem orelse IsDcClass of
-        true -> discrete;
-        false -> integrated
+    ExplicitDisc =
+        maps:get(<<"intel.is_discrete">>, Details, false) =:= true orelse
+            opt_pos_int(maps:get(vram_bytes, Raw, undefined)) =/= undefined,
+    case ExplicitDisc of
+        true ->
+            discrete;
+        false ->
+            case is_linux_non_rc_intel_pci(maps:get(id, Raw, undefined), Pci) of
+                true -> discrete;
+                false -> integrated
+            end
     end;
 classify_kind(_Io, _Bus, _Pci, _Drv, <<"agx">>, _Apu, _Raw, _Details) ->
     integrated;
 classify_kind(_Io, _Bus, _Pci, _Drv, _Fam, _Apu, _Raw, _Details) ->
     unknown.
+
+is_nvidia_pci_igpu_id(#{device_id := Did})
+  when Did =:= 16#2b00; Did =:= 16#3400; Did =:= 16#2e12 ->
+    true;
+is_nvidia_pci_igpu_id(_) ->
+    false.
+
+maybe_tag_nvidia_c2c(<<"nvidia">>, #{device_id := Did}, Details) when is_integer(Did) ->
+    IsC2c =
+        (Did >= 16#2340 andalso Did =< 16#237f) orelse
+        (Did >= 16#2940 andalso Did =< 16#297f) orelse
+        (Did >= 16#31c0 andalso Did =< 16#31ff) orelse
+        Did =:= 16#31a1 orelse
+        (Did >= 16#3040 andalso Did =< 16#307f) orelse
+        (Did >= 16#30c0 andalso Did =< 16#30ff),
+    case IsC2c of
+        true -> Details#{<<"nvidia.c2c_coherent">> => true};
+        false -> Details
+    end;
+maybe_tag_nvidia_c2c(_, _, Details) ->
+    Details.
+
+%% On bare-metal Linux, an Intel iGPU is always root-complex integrated at
+%% /sys/devices/pci0000:00/0000:00:02.<fn> (no upstream PCIe bridge).
+is_linux_non_rc_intel_pci(<<"/sys/devices/pci", _/binary>> = Id, _Pci) ->
+    case binary:split(Id, <<"/">>, [global]) of
+        [<<>>, <<"sys">>, <<"devices">>, <<"pci0000:00">>, <<"0000:00:02.", _/binary>>] ->
+            false;
+        _ ->
+            true
+    end;
+is_linux_non_rc_intel_pci(_, #{slot := <<"0000:00:02.", _/binary>>}) ->
+    false;
+is_linux_non_rc_intel_pci(_, #{slot := Slot}) when is_binary(Slot), byte_size(Slot) > 0 ->
+    true;
+is_linux_non_rc_intel_pci(_, _) ->
+    false.
 
 classify_memory_model(integrated, _Family, _Pci, _Raw, _Details) ->
     unified;
@@ -495,7 +554,7 @@ classify_memory_model(_, _Family, _Pci, Raw, _Details) ->
         _ -> dedicated
     end.
 
-classify_roles(Pci, Driver, Family, _Kind) ->
+classify_roles(Pci, Driver, Family, Kind, Model) ->
     PciBaseSub =
         case Pci of
             #{pci_class := C} when is_integer(C) -> (C bsr 8) band 16#ffff;
@@ -503,11 +562,18 @@ classify_roles(Pci, Driver, Family, _Kind) ->
         end,
     case PciBaseSub of
         16#0302 ->
-            %% 3D controller (e.g. headless NVIDIA datacenter compute cards)
-            [compute];
+            %% 3D controller: datacenter compute cards are compute-only, while
+            %% Optimus laptop GeForce GPUs also serve graphics via PRIME offload.
+            case is_graphics_3d_controller_model(Model) of
+                true -> [compute, graphics];
+                false -> [compute]
+            end;
         16#0380 ->
-            %% Display controller (e.g. headless AMD Instinct / Intel DC GPU Max)
-            [compute];
+            %% Intel iGPUs report 0x0380 when not boot VGA; headless datacenter cards are compute-only.
+            case {Family, Kind} of
+                {<<"intel-gpu">>, integrated} -> [compute, graphics];
+                _ -> [compute]
+            end;
         _ ->
             case {Driver, Family} of
                 {<<"lima">>, _} -> [graphics];
@@ -516,6 +582,15 @@ classify_roles(Pci, Driver, Family, _Kind) ->
                 _ -> [compute, graphics]
             end
     end.
+
+is_graphics_3d_controller_model(Model) when is_binary(Model) ->
+    Lower = string:lowercase(binary_to_list(Model)),
+    string:find(Lower, "geforce") =/= nomatch orelse
+        string:find(Lower, "laptop") =/= nomatch orelse
+        string:find(Lower, "mobile") =/= nomatch orelse
+        string:find(Lower, "max-q") =/= nomatch;
+is_graphics_3d_controller_model(_) ->
+    false.
 
 %% ---------------- PCI & AMD GFX Helpers ----------------
 

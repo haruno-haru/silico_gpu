@@ -82,10 +82,16 @@ static ERL_NIF_TERM make_host_os(ErlNifEnv *env) {
 #endif
 }
 
-static void add_kernel_release(ErlNifEnv *env, ERL_NIF_TERM *root) {
+static void add_kernel_release(ErlNifEnv *env, ERL_NIF_TERM *root, char *rel_out, size_t rel_cap) {
     struct utsname uts;
     if (uname(&uts) == 0 && uts.release[0] != '\0') {
         map_put(env, root, "kernel_release", make_bin(env, uts.release));
+        if (rel_out && rel_cap > 0) {
+            size_t len = strlen(uts.release);
+            if (len < rel_cap) {
+                memcpy(rel_out, uts.release, len + 1);
+            }
+        }
     }
 }
 
@@ -352,7 +358,9 @@ static void probe_macos_accelerators(
 
         char name_buf[128] = "";
         char parent_class[128] = "";
+        char parent_model[256] = "";
         int parent_has_pci = 0;
+        int parent_pci_tunnelled = 0;
         uint64_t parent_vram = 0;
         uint64_t ps_min_khz = 0, ps_max_khz = 0;
         int has_perf_states = 0;
@@ -375,6 +383,12 @@ static void probe_macos_accelerators(
                     snprintf(name_buf, sizeof(name_buf), "%s", pion);
                     strip_at_location_buf(name_buf);
                 }
+            }
+
+            CFTypeRef pmodel_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("model"), kCFAllocatorDefault, 0);
+            if (pmodel_ref) {
+                cf_to_str(pmodel_ref, parent_model, sizeof(parent_model));
+                CFRelease(pmodel_ref);
             }
 
             CFTypeRef compat_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("compatible"), kCFAllocatorDefault, 0);
@@ -420,15 +434,17 @@ static void probe_macos_accelerators(
             if (pvref) CFRelease(pvref);
             if (pdref) CFRelease(pdref);
 
-            int is_builtin_intel = 0;
-            if (parent_has_pci && (pvid & 0xffffu) == 0x8086u) {
-                CFTypeRef bi_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("built-in"), kCFAllocatorDefault, 0);
-                if (bi_ref) {
-                    is_builtin_intel = 1;
-                    CFRelease(bi_ref);
+            CFTypeRef tun_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("IOPCITunnelled"), kCFAllocatorDefault, 0);
+            if (tun_ref) {
+                int tun = 0;
+                if (cf_to_bool(tun_ref, &tun) && tun) {
+                    parent_pci_tunnelled = 1;
                 }
+                CFRelease(tun_ref);
             }
-            if (!is_builtin_intel) {
+
+            /* Intel GPUs on macOS are always integrated (shared system RAM), so skip VRAM props. */
+            if (!(parent_has_pci && (pvid & 0xffffu) == 0x8086u)) {
                 uint64_t vram_tmp = 0;
                 CFTypeRef vref = IORegistryEntryCreateCFProperty(parent, CFSTR("VRAM,totalsize"), kCFAllocatorDefault, 0);
                 if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0) {
@@ -501,8 +517,15 @@ static void probe_macos_accelerators(
         if (ref) CFRelease(ref);
 
         ref = IORegistryEntryCreateCFProperty(svc, CFSTR("model"), kCFAllocatorDefault, 0);
-        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put(env, &dev, "model", make_bin(env, sbuf));
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) {
+            map_put(env, &dev, "model", make_bin(env, sbuf));
+        } else if (parent_model[0] != '\0') {
+            map_put(env, &dev, "model", make_bin(env, parent_model));
+        }
         if (ref) CFRelease(ref);
+        if (parent_pci_tunnelled) {
+            map_put_bin_key(env, &details, "iokit.pci_tunnelled", enif_make_atom(env, "true"));
+        }
 
         ref = IORegistryEntryCreateCFProperty(svc, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0);
         if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) map_put(env, &dev, "driver", make_bin(env, sbuf));
@@ -579,7 +602,7 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
     ERL_NIF_TERM root = enif_make_new_map(env);
     map_put(env, &root, "os", make_host_os(env));
     map_put(env, &root, "arch", make_host_arch(env));
-    add_kernel_release(env, &root);
+    add_kernel_release(env, &root, NULL, 0);
 
     ERL_NIF_TERM devices = enif_make_list(env, 0);
     ERL_NIF_TERM warnings = enif_make_list(env, 0);
@@ -947,17 +970,71 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
 
 /* ---------------- DRM Exclusion & Driver Enrichment ---------------- */
 
+static int kernel_release_at_least(const char *rel, unsigned int req_maj, unsigned int req_min) {
+    if (!rel || !isdigit((unsigned char)rel[0])) return 0;
+    unsigned int maj = 0, min = 0;
+    if (sscanf(rel, "%u.%u", &maj, &min) != 2) return 0;
+    return (maj > req_maj) || (maj == req_maj && min >= req_min);
+}
+
+static int path_exists_stat(const char *base, const char *suffix) {
+    char path[PATH_MAX];
+    struct stat st;
+    if (!join_path(path, sizeof(path), base, suffix)) return 0;
+    return stat(path, &st) == 0;
+}
+
+static int has_hwmon_named(const char *phys_dir, const char *expected_name) {
+    char hwmon_dir[PATH_MAX];
+    if (!join_path(hwmon_dir, sizeof(hwmon_dir), phys_dir, "/hwmon")) return 0;
+    DIR *d = opendir(hwmon_dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "hwmon", 5) != 0) continue;
+        char entry_dir[PATH_MAX], path[PATH_MAX], sbuf[64];
+        if (!join_path3(entry_dir, sizeof(entry_dir), hwmon_dir, "/", ent->d_name)) continue;
+        if (join_path(path, sizeof(path), entry_dir, "/name") &&
+            read_file_str(path, sbuf, sizeof(sbuf)) &&
+            strcmp(sbuf, expected_name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int has_nonempty_devfreq_dir(const char *phys_dir) {
+    char df_root[PATH_MAX];
+    if (!join_path(df_root, sizeof(df_root), phys_dir, "/devfreq")) return 0;
+    DIR *d = opendir(df_root);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] != '.') {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static int is_excluded_drm_driver(const char *name) {
     if (!name || name[0] == '\0') return 0;
     static const char *const excluded[] = {
-        "simple-framebuffer", "simpledrm", "efifb", "vesafb", "ofdrm",
+        "simple-framebuffer", "simpledrm", "ofdrm",
         "ast", "mgag200", "bochs-drm", "bochs", "cirrus", "qxl",
         "hyperv_drm", "vboxvideo", "vkms", "vgem", "udl", "evdi",
         "linlondp", "komeda", "rockchip-drm", "sun4i-drm", "imx-drm",
         "meson-drm", "mediatek-drm", "exynos-drm", "tidss", "rcar-du",
-        "armada-drm", "sti-drm", "hdlcd", "malidp", "pl111_drm",
-        "atmel-hlcdc", "fsl-dcu-drm", "stm-ltdc", "ingenic-drm",
-        "mcde", "kirin-drm", "hisilicon", "msm_dpu"
+        "armada-drm", "sti", "hdlcd", "mali-dp", "pl111_drm",
+        "atmel-hlcdc-display-controller", "fsl-dcu", "stm32-display",
+        "ingenic-drm", "mcde", "kirin-drm", "hibmc-drm", "msm_dpu",
+        "omapdrm", "loongson", "nv_platform", "tegra_drm"
     };
     for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
         if (strcmp(name, excluded[i]) == 0) return 1;
@@ -965,10 +1042,22 @@ static int is_excluded_drm_driver(const char *name) {
     return 0;
 }
 
+static int is_excluded_drm_phys(const char *phys_dir, const char *sub_name) {
+    if (sub_name && strcmp(sub_name, "faux") == 0) return 1;
+    if (!phys_dir || phys_dir[0] == '\0') return 0;
+    const char *base = strrchr(phys_dir, '/');
+    base = base ? (base + 1) : phys_dir;
+    if (strcmp(base, "vgem") == 0 || strcmp(base, "vkms") == 0) return 1;
+    if (strncmp(base, "amdgpu_xcp", 10) == 0) return 1;
+    return 0;
+}
+
 static int is_known_gpu_drm_driver(const char *name) {
     if (!name || name[0] == '\0') return 0;
     static const char *const known[] = {
-        "nvidia", "amdgpu", "radeon", "i915", "xe", "nouveau", "nova",
+        "nvidia", "amdgpu", "radeon", "i915", "xe", "nouveau",
+        "nova", "NovaCore", "nova-core", "nova_core", "nova_drm",
+        "Nova.Nova", "nova-drm.nova-drm",
         "asahi", "panthor", "panfrost", "lima", "v3d", "etnaviv",
         "powervr", "pvrsrvkm", "vmwgfx"
     };
@@ -986,21 +1075,92 @@ static int is_msm_display_controller(const char *drv, const char *mod, const cha
     return 0;
 }
 
-static int should_include_drm(const char *drv, const char *mod, int has_render) {
+static int is_virtio_gpu_3d_capable(const char *phys_dir) {
+    char path[PATH_MAX], fbuf[128];
+    if (join_path(path, sizeof(path), phys_dir, "/features") &&
+        read_file_str(path, fbuf, sizeof(fbuf))) {
+        size_t len = strlen(fbuf);
+        int has_virgl = (len >= 1 && fbuf[0] == '1');
+        int has_ctx_init = (len >= 5 && fbuf[4] == '1');
+        return has_virgl || has_ctx_init;
+    }
+    return 1;
+}
+
+static int should_include_drm(const char *phys_dir, const char *sub_name, const char *drv, const char *mod, int has_render) {
+    if (is_excluded_drm_phys(phys_dir, sub_name)) return 0;
     if (is_excluded_drm_driver(drv) || is_excluded_drm_driver(mod)) return 0;
+    if (strcmp(drv, "drm") == 0 && (strcmp(mod, "tegra_drm") == 0 || strcmp(mod, "tegra-drm") == 0)) return 0;
     if (strcmp(drv, "vc4") == 0 || strcmp(drv, "vc4-drm") == 0 || strcmp(mod, "vc4") == 0) {
         return has_render;
     }
-    if (strcmp(drv, "virtio-pci") == 0 || strcmp(drv, "virtio_gpu") == 0 || strcmp(mod, "virtio_gpu") == 0) {
-        return has_render;
+    if (strcmp(drv, "virtio_gpu") == 0 || strcmp(mod, "virtio_gpu") == 0) {
+        return has_render && is_virtio_gpu_3d_capable(phys_dir);
     }
     return has_render || is_known_gpu_drm_driver(drv) || is_known_gpu_drm_driver(mod);
+}
+
+static int detect_linux_amdgpu_is_apu(const char *phys_dir, int kernel_ge_6_7) {
+    char path[PATH_MAX];
+    char sbuf[64];
+
+    /* 1. Optional forward-looking explicit kernel sysfs attribute (1 = APU, 0 = dGPU). */
+    if (join_path(path, sizeof(path), phys_dir, "/apu") &&
+        read_file_str(path, sbuf, sizeof(sbuf))) {
+        if (strcmp(sbuf, "1") == 0) return 1;
+        if (strcmp(sbuf, "0") == 0) return 0;
+    }
+
+    /* 2. board_info (Linux >= 6.7): unconditionally registered and hidden iff AMD_IS_APU.
+     *    NEVER read its contents (unreferenced MMIO register read); stat() only. */
+    if (path_exists_stat(phys_dir, "/board_info")) return 0;
+
+    /* 3. uma/carveout (Linux >= 7.0): created only on AMD_IS_APU with ATCS UMA support. */
+    if (path_exists_stat(phys_dir, "/uma/carveout")) return 1;
+
+    /* 4. smartshift_apu_power and pcie_bw are never created on APUs; presence proves dGPU. */
+    if (path_exists_stat(phys_dir, "/smartshift_apu_power") ||
+        path_exists_stat(phys_dir, "/pcie_bw")) {
+        return 0;
+    }
+
+    /* 5. Zero-wake hwmon check: amdgpu exposes in1_label ("vddnb") only on consumer APUs. */
+    char hwmon_dir[PATH_MAX];
+    if (join_path(hwmon_dir, sizeof(hwmon_dir), phys_dir, "/hwmon")) {
+        DIR *d = opendir(hwmon_dir);
+        if (d) {
+            int found_vddnb = 0;
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strncmp(ent->d_name, "hwmon", 5) != 0) continue;
+                char entry_dir[PATH_MAX], npath[PATH_MAX], lpath[PATH_MAX];
+                if (!join_path3(entry_dir, sizeof(entry_dir), hwmon_dir, "/", ent->d_name)) continue;
+                if (join_path(npath, sizeof(npath), entry_dir, "/name") &&
+                    read_file_str(npath, sbuf, sizeof(sbuf)) &&
+                    strcmp(sbuf, "amdgpu") == 0 &&
+                    join_path(lpath, sizeof(lpath), entry_dir, "/in1_label") &&
+                    read_file_str(lpath, sbuf, sizeof(sbuf)) &&
+                    strcmp(sbuf, "vddnb") == 0) {
+                    found_vddnb = 1;
+                    break;
+                }
+            }
+            closedir(d);
+            if (found_vddnb) return 1;
+        }
+    }
+
+    /* 6. On Linux >= 6.7, absence of board_info proves AMD_IS_APU (including MI300A / DPM=0). */
+    if (kernel_ge_6_7) return 1;
+
+    return -1;
 }
 
 static void enrich_linux_amdgpu(
     ErlNifEnv *env,
     const char *phys_dir,
     int is_suspended,
+    int kernel_ge_6_7,
     ERL_NIF_TERM *dev,
     ERL_NIF_TERM *details
 ) {
@@ -1011,6 +1171,7 @@ static void enrich_linux_amdgpu(
     if (join_path(path, sizeof(path), phys_dir, "/mem_info_vram_total") &&
         read_file_u64_base(path, 10, &uv) && uv > 0) {
         map_put(env, dev, "vram_bytes", enif_make_uint64(env, uv));
+        map_put_bin_key(env, details, "amdgpu.vram_total_bytes", enif_make_uint64(env, uv));
     }
     if (join_path(path, sizeof(path), phys_dir, "/mem_info_gtt_total") &&
         read_file_u64_base(path, 10, &uv) && uv > 0) {
@@ -1024,9 +1185,11 @@ static void enrich_linux_amdgpu(
         read_file_str(path, sbuf, sizeof(sbuf))) {
         map_put(env, dev, "model", make_bin(env, sbuf));
     }
-    struct stat st;
-    if (join_path(path, sizeof(path), phys_dir, "/smartshift_apu_power") && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+    int is_apu = detect_linux_amdgpu_is_apu(phys_dir, kernel_ge_6_7);
+    if (is_apu == 1) {
         map_put_bin_key(env, details, "amdgpu.is_apu", enif_make_atom(env, "true"));
+    } else if (is_apu == 0) {
+        map_put_bin_key(env, details, "amdgpu.is_apu", enif_make_atom(env, "false"));
     }
 
     int64_t maj = -1, min = -1, rev = -1;
@@ -1081,18 +1244,96 @@ static void enrich_linux_amdgpu(
     }
 }
 
-static void enrich_linux_i915(ErlNifEnv *env, const char *phys_dir, int is_suspended, ERL_NIF_TERM *dev) {
-    char path[PATH_MAX];
+static int find_i915_gt_dir(const char *card_dir, char *out, size_t cap) {
+    char gt_root[PATH_MAX];
+    if (!join_path(gt_root, sizeof(gt_root), card_dir, "/gt")) return 0;
+    char gt0[PATH_MAX];
+    struct stat st;
+    if (join_path(gt0, sizeof(gt0), gt_root, "/gt0") && stat(gt0, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return copy_str_bounded(out, cap, gt0);
+    }
+    DIR *d = opendir(gt_root);
+    if (!d) return 0;
+    char best[64] = "";
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "gt", 2) != 0 || !all_digits_str(ent->d_name + 2)) continue;
+        if (best[0] == '\0' || strcmp(ent->d_name, best) < 0) {
+            copy_str_bounded(best, sizeof(best), ent->d_name);
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0') return 0;
+    return join_path3(out, cap, gt_root, "/", best);
+}
+
+static void enrich_linux_i915(
+    ErlNifEnv *env,
+    const char *phys_dir,
+    const char *card_name,
+    int is_suspended,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *details
+) {
+    char card_dir[PATH_MAX], path[PATH_MAX];
     uint64_t uv = 0;
-    if (join_path(path, sizeof(path), phys_dir, "/lmem_total_bytes") && read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "vram_bytes", enif_make_uint64(env, uv));
-    if (join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_RPn_freq_mhz") && read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
-    if (join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_RP0_freq_mhz") && read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
-    if (!is_suspended && join_path(path, sizeof(path), phys_dir, "/gt/gt0/rps_act_freq_mhz") &&
-        read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+
+    if (has_hwmon_named(phys_dir, "i915")) {
+        map_put_bin_key(env, details, "intel.is_discrete", enif_make_atom(env, "true"));
+    }
+
+    if (card_name && card_name[0] != '\0' &&
+        join_path(card_dir, sizeof(card_dir), "/sys/class/drm/", card_name)) {
+        /* lmem_total_bytes exists only on out-of-tree i915 backports, under cardN/. */
+        if (join_path(path, sizeof(path), card_dir, "/lmem_total_bytes") &&
+            read_file_u64_base(path, 10, &uv) && uv > 0) {
+            map_put(env, dev, "vram_bytes", enif_make_uint64(env, uv));
+            map_put_bin_key(env, details, "intel.is_discrete", enif_make_atom(env, "true"));
+        }
+        char gt_dir[PATH_MAX];
+        if (find_i915_gt_dir(card_dir, gt_dir, sizeof(gt_dir))) {
+            if (join_path(path, sizeof(path), gt_dir, "/rps_RPn_freq_mhz") &&
+                read_file_u64_base(path, 10, &uv) && uv > 0)
+                map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+            if (join_path(path, sizeof(path), gt_dir, "/rps_RP0_freq_mhz") &&
+                read_file_u64_base(path, 10, &uv) && uv > 0)
+                map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+            if (!is_suspended && join_path(path, sizeof(path), gt_dir, "/rps_act_freq_mhz") &&
+                read_file_u64_base(path, 10, &uv) && uv > 0)
+                map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+        }
+    }
+}
+
+static int find_xe_render_gt_dir(const char *phys_dir, char *out, size_t cap) {
+    char tile_dir[PATH_MAX];
+    if (!join_path(tile_dir, sizeof(tile_dir), phys_dir, "/tile0")) return 0;
+    DIR *d = opendir(tile_dir);
+    if (!d) return 0;
+
+    char best_render[64] = "";
+    char best_any[64] = "";
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "gt", 2) != 0 || !all_digits_str(ent->d_name + 2)) continue;
+        char gt_dir[PATH_MAX], eng_dir[PATH_MAX];
+        if (!join_path3(gt_dir, sizeof(gt_dir), tile_dir, "/", ent->d_name)) continue;
+        if (best_any[0] == '\0' || strcmp(ent->d_name, best_any) < 0) {
+            copy_str_bounded(best_any, sizeof(best_any), ent->d_name);
+        }
+        if (join_path(eng_dir, sizeof(eng_dir), gt_dir, "/engines")) {
+            if (path_exists_stat(eng_dir, "/rcs") || path_exists_stat(eng_dir, "/ccs")) {
+                if (best_render[0] == '\0' || strcmp(ent->d_name, best_render) < 0) {
+                    copy_str_bounded(best_render, sizeof(best_render), ent->d_name);
+                }
+            }
+        }
+    }
+    closedir(d);
+
+    const char *chosen = best_render[0] != '\0' ? best_render : best_any;
+    if (chosen[0] == '\0') return 0;
+    return join_path3(out, cap, tile_dir, "/", chosen);
 }
 
 static void enrich_linux_xe(
@@ -1102,18 +1343,47 @@ static void enrich_linux_xe(
     ERL_NIF_TERM *dev,
     ERL_NIF_TERM *details
 ) {
-    char path[PATH_MAX];
+    char gt_dir[PATH_MAX], freq_dir[PATH_MAX], path[PATH_MAX];
     uint64_t uv = 0;
-    if (join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/rpn_freq") && read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
-    if (join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/rp0_freq") && read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
-    if (!is_suspended && join_path(path, sizeof(path), phys_dir, "/tile0/gt0/freq0/act_freq") &&
-        read_file_u64_base(path, 10, &uv) && uv > 0)
-        map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
-    struct stat st;
-    if (join_path(path, sizeof(path), phys_dir, "/tile0/memory/freq0") && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        map_put_bin_key(env, details, "xe.has_vram", enif_make_atom(env, "true"));
+
+    if (has_hwmon_named(phys_dir, "xe") ||
+        path_exists_stat(phys_dir, "/survivability_mode") ||
+        path_exists_stat(phys_dir, "/vram_d3cold_threshold")) {
+        map_put_bin_key(env, details, "intel.is_discrete", enif_make_atom(env, "true"));
+    }
+
+    if (find_xe_render_gt_dir(phys_dir, gt_dir, sizeof(gt_dir)) &&
+        join_path(freq_dir, sizeof(freq_dir), gt_dir, "/freq0")) {
+        /* rpn_freq is cached and zero-wake across all kernels; rp0_freq wakes on 6.10-6.18. */
+        if (join_path(path, sizeof(path), freq_dir, "/rpn_freq") &&
+            read_file_u64_base(path, 10, &uv) && uv > 0)
+            map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+        if (!is_suspended && join_path(path, sizeof(path), freq_dir, "/rp0_freq") &&
+            read_file_u64_base(path, 10, &uv) && uv > 0)
+            map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+        if (!is_suspended && join_path(path, sizeof(path), freq_dir, "/act_freq") &&
+            read_file_u64_base(path, 10, &uv) && uv > 0)
+            map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
+    }
+}
+
+static void maybe_promote_aux_to_pci(char *phys_dir, size_t cap) {
+    char sub_link[PATH_MAX], sub_name[64] = "";
+    if (!join_path(sub_link, sizeof(sub_link), phys_dir, "/subsystem")) return;
+    if (!read_link_basename(sub_link, sub_name, sizeof(sub_name))) return;
+    if (strcmp(sub_name, "auxiliary") != 0) return;
+
+    char parent[PATH_MAX];
+    if (!copy_str_bounded(parent, sizeof(parent), phys_dir)) return;
+    char *slash = strrchr(parent, '/');
+    if (!slash || slash == parent) return;
+    *slash = '\0';
+
+    char psub_link[PATH_MAX], psub_name[64] = "";
+    if (join_path(psub_link, sizeof(psub_link), parent, "/subsystem") &&
+        read_link_basename(psub_link, psub_name, sizeof(psub_name)) &&
+        strcmp(psub_name, "pci") == 0) {
+        copy_str_bounded(phys_dir, cap, parent);
     }
 }
 
@@ -1125,6 +1395,7 @@ typedef struct {
 
 static void probe_linux_drm(
     ErlNifEnv *env,
+    int kernel_ge_6_7,
     ERL_NIF_TERM *devices_list,
     ERL_NIF_TERM *warnings_list,
     int *complete,
@@ -1161,6 +1432,7 @@ static void probe_linux_drm(
                 continue;
             }
         }
+        maybe_promote_aux_to_pci(phys_dir, sizeof(phys_dir));
 
         size_t idx = count;
         for (size_t i = 0; i < count; i++) {
@@ -1206,9 +1478,13 @@ static void probe_linux_drm(
         char drv[128] = "";
         char mod[128] = "";
         char compat[128] = "";
+        char sub_link[PATH_MAX], sub_name[64] = "";
         read_driver_and_version(env, phys_dir, NULL, drv, sizeof(drv), 0);
         read_module_name(phys_dir, mod, sizeof(mod));
         read_dt_compatible(phys_dir, compat, sizeof(compat));
+        if (join_path(sub_link, sizeof(sub_link), phys_dir, "/subsystem")) {
+            (void)read_link_basename(sub_link, sub_name, sizeof(sub_name));
+        }
 
         if (is_msm_display_controller(drv, mod, compat)) {
             if (msm_render_out) {
@@ -1225,7 +1501,7 @@ static void probe_linux_drm(
             }
             continue;
         }
-        if (!should_include_drm(drv, mod, render_name[0] != '\0')) {
+        if (!should_include_drm(phys_dir, sub_name, drv, mod, render_name[0] != '\0')) {
             continue;
         }
 
@@ -1252,18 +1528,14 @@ static void probe_linux_drm(
             attach_device_node_access(env, dev_node, &dev, warnings_list);
         }
 
-        char sub_link[PATH_MAX], sub_name[64] = "";
         int is_pci = 0;
         const char *bus_atom = "unknown";
-        if (join_path(sub_link, sizeof(sub_link), phys_dir, "/subsystem") &&
-            read_link_basename(sub_link, sub_name, sizeof(sub_name))) {
-            if (strcmp(sub_name, "pci") == 0) {
-                is_pci = 1;
-                bus_atom = "pci";
-                attach_pci_info(env, phys_dir, &dev);
-            } else if (strcmp(sub_name, "platform") == 0) {
-                bus_atom = "soc";
-            }
+        if (strcmp(sub_name, "pci") == 0) {
+            is_pci = 1;
+            bus_atom = "pci";
+            attach_pci_info(env, phys_dir, &dev);
+        } else if (strcmp(sub_name, "platform") == 0) {
+            bus_atom = "soc";
         }
         if (!is_pci && (strcmp(drv, "virtio_gpu") == 0 || strcmp(mod, "virtio_gpu") == 0)) {
             bus_atom = "virtual";
@@ -1298,13 +1570,18 @@ static void probe_linux_drm(
         }
 
         if (strcmp(drv, "amdgpu") == 0) {
-            enrich_linux_amdgpu(env, phys_dir, is_suspended, &dev, &details);
+            enrich_linux_amdgpu(env, phys_dir, is_suspended, kernel_ge_6_7, &dev, &details);
         } else if (strcmp(drv, "i915") == 0) {
-            enrich_linux_i915(env, phys_dir, is_suspended, &dev);
+            enrich_linux_i915(env, phys_dir, card_name, is_suspended, &dev, &details);
         } else if (strcmp(drv, "xe") == 0) {
             enrich_linux_xe(env, phys_dir, is_suspended, &dev, &details);
         } else {
             read_devfreq_info(env, phys_dir, &dev);
+            if (is_pci && (strcmp(drv, "nvidia") == 0 || strcmp(drv, "nouveau") == 0 ||
+                           strcmp(drv, "NovaCore") == 0 || strcmp(drv, "nova-core") == 0) &&
+                has_nonempty_devfreq_dir(phys_dir)) {
+                map_put_bin_key(env, &details, "nvidia.has_devfreq", enif_make_atom(env, "true"));
+            }
         }
 
         map_put(env, &dev, "iommu_groups", iommu);
@@ -1448,9 +1725,14 @@ static void probe_linux_kfd(
             map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, max_clk * 1000ULL));
         }
         char mb_dir[PATH_MAX];
-        if (cpu_cores == 0 && join_path(mb_dir, sizeof(mb_dir), ndir, "/mem_banks")) {
+        if (join_path(mb_dir, sizeof(mb_dir), ndir, "/mem_banks")) {
             uint64_t fb_vram = sum_kfd_fb_vram(mb_dir);
-            if (fb_vram > 0) map_put(env, &dev, "vram_bytes", enif_make_uint64(env, fb_vram));
+            if (fb_vram > 0) {
+                map_put_bin_key(env, &details, "kfd.local_mem_bytes", enif_make_uint64(env, fb_vram));
+                if (cpu_cores == 0) {
+                    map_put(env, &dev, "vram_bytes", enif_make_uint64(env, fb_vram));
+                }
+            }
         }
 
         map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, strtoull(ent->d_name, NULL, 10)));
@@ -1670,8 +1952,9 @@ static void probe_linux_nvgpu(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    const char *dir = "/sys/bus/platform/drivers/nvgpu";
-    DIR *d = open_sysfs_dir(dir, "nvgpu", env, warnings_list, complete);
+    /* L4T Jetson platform driver is registered as gk20a (module nvgpu). */
+    const char *dir = "/sys/bus/platform/drivers/gk20a";
+    DIR *d = open_sysfs_dir(dir, "gk20a", env, warnings_list, complete);
     if (!d) return;
 
     struct dirent *ent;
@@ -1709,7 +1992,7 @@ static void probe_linux_nvgpu(
 
         char drv[128] = "";
         read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
-        if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "nvgpu"));
+        if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "gk20a"));
         read_devfreq_info(env, phys_dir, &dev);
         read_iommu_group_into_list(env, phys_dir, &iommu);
         attach_numa_node(env, phys_dir, &dev);
@@ -1747,6 +2030,13 @@ static void trim_inplace(char *s) {
     while (len > 0 && isspace((unsigned char)start[len - 1])) len--;
     memmove(s, start, len);
     s[len] = '\0';
+}
+
+static int is_nvidia_placeholder(const char *v) {
+    if (!v || v[0] == '\0') return 1;
+    if (strcasecmp(v, "N/A") == 0) return 1;
+    if (strncmp(v, "??.", 3) == 0) return 1;
+    return 0;
 }
 
 static void probe_linux_nvidia_proc(
@@ -1813,13 +2103,19 @@ static void probe_linux_nvidia_proc(
             trim_inplace(v);
             if (v[0] == '\0' || strcmp(k, "GPU UUID") == 0) continue;
 
-            if (strcmp(k, "Model") == 0) copy_str_bounded(model, sizeof(model), v);
-            else if (strcmp(k, "Video BIOS") == 0) copy_str_bounded(vbios, sizeof(vbios), v);
-            else if (strcmp(k, "Bus Type") == 0) copy_str_bounded(bus_type, sizeof(bus_type), v);
-            else if (strcmp(k, "DMA Size") == 0) copy_str_bounded(dma_size, sizeof(dma_size), v);
-            else if (strcmp(k, "Bus Location") == 0) copy_str_bounded(slot, sizeof(slot), v);
-            else if (strcmp(k, "GPU Firmware") == 0) copy_str_bounded(firmware, sizeof(firmware), v);
-            else if (strcmp(k, "Device Minor") == 0 && all_digits_str(v)) {
+            if (strcmp(k, "Model") == 0) {
+                if (!is_nvidia_placeholder(v)) copy_str_bounded(model, sizeof(model), v);
+            } else if (strcmp(k, "Video BIOS") == 0) {
+                if (!is_nvidia_placeholder(v)) copy_str_bounded(vbios, sizeof(vbios), v);
+            } else if (strcmp(k, "Bus Type") == 0) {
+                copy_str_bounded(bus_type, sizeof(bus_type), v);
+            } else if (strcmp(k, "DMA Size") == 0) {
+                copy_str_bounded(dma_size, sizeof(dma_size), v);
+            } else if (strcmp(k, "Bus Location") == 0) {
+                copy_str_bounded(slot, sizeof(slot), v);
+            } else if (strcmp(k, "GPU Firmware") == 0) {
+                if (!is_nvidia_placeholder(v)) copy_str_bounded(firmware, sizeof(firmware), v);
+            } else if (strcmp(k, "Device Minor") == 0 && all_digits_str(v)) {
                 minor = (uint64_t)strtoull(v, NULL, 10);
                 has_minor = 1;
             } else if (strcmp(k, "GPU Excluded") == 0) {
@@ -1841,6 +2137,10 @@ static void probe_linux_nvidia_proc(
             attach_pci_info(env, phys_dir, &dev);
             attach_numa_node(env, phys_dir, &dev);
             read_iommu_group_into_list(env, phys_dir, &iommu);
+            read_devfreq_info(env, phys_dir, &dev);
+            if (has_nonempty_devfreq_dir(phys_dir)) {
+                map_put_bin_key(env, &details, "nvidia.has_devfreq", enif_make_atom(env, "true"));
+            }
         } else {
             char fallback_id[128];
             if (join_path(fallback_id, sizeof(fallback_id), "nvidia:", slot)) {
@@ -1894,6 +2194,11 @@ static void probe_linux_nvidia_proc(
             copy_str_bounded(name_buf, sizeof(name_buf), slot);
         }
 
+        /* stat() only on numa_status (reading it invokes RM); created only on coherent NUMA GPUs. */
+        if (path_exists_stat(gdir, "/numa_status")) {
+            map_put_bin_key(env, &details, "nvidia.numa", enif_make_atom(env, "true"));
+        }
+
         char ppath[PATH_MAX];
         if (join_path(ppath, sizeof(ppath), gdir, "/power")) {
             FILE *pf = fopen(ppath, "r");
@@ -1909,7 +2214,8 @@ static void probe_linux_nvidia_proc(
                     trim_inplace(v);
                     if (strcmp(k, "Runtime D3 status") == 0 && v[0] != '\0') {
                         map_put_bin_key(env, &details, "nvidia.runtime_d3_status", make_bin(env, v));
-                        break;
+                    } else if (strcmp(k, "Tegra iGPU Rail-Gating") == 0 && strcasecmp(v, "Enabled") == 0) {
+                        map_put_bin_key(env, &details, "nvidia.tegra_igpu", enif_make_atom(env, "true"));
                     }
                 }
                 fclose(pf);
@@ -1919,9 +2225,7 @@ static void probe_linux_nvidia_proc(
         map_put(env, &dev, "name", make_bin(env, name_buf));
         map_put(env, &dev, "vendor", make_bin(env, "NVIDIA"));
         map_put(env, &dev, "family", make_bin(env, "nvidia"));
-        map_put(env, &dev, "kind", enif_make_atom(env, "discrete"));
         map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
-        map_put(env, &dev, "memory_model", enif_make_atom(env, "dedicated"));
         map_put(env, &dev, "driver", make_bin(env, "nvidia"));
         map_put(env, &dev, "phase", enif_make_uint(env, 1));
         map_put(env, &dev, "priority", enif_make_uint(env, 10));
@@ -2021,14 +2325,17 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     ERL_NIF_TERM root = enif_make_new_map(env);
     map_put(env, &root, "os", make_host_os(env));
     map_put(env, &root, "arch", make_host_arch(env));
-    add_kernel_release(env, &root);
+
+    char krel[128] = "";
+    add_kernel_release(env, &root, krel, sizeof(krel));
+    int kernel_ge_6_7 = kernel_release_at_least(krel, 6, 7);
 
     ERL_NIF_TERM devices = enif_make_list(env, 0);
     ERL_NIF_TERM warnings = enif_make_list(env, 0);
     int complete = 1;
     char msm_render[64] = "";
 
-    probe_linux_drm(env, &devices, &warnings, &complete, msm_render, sizeof(msm_render));
+    probe_linux_drm(env, kernel_ge_6_7, &devices, &warnings, &complete, msm_render, sizeof(msm_render));
     probe_linux_kfd(env, &devices, &warnings, &complete);
     probe_linux_mali_kbase(env, &devices, &warnings, &complete);
     probe_linux_adreno_and_kgsl(env, msm_render, &devices, &warnings, &complete);
