@@ -6,6 +6,7 @@
     probe_raw/0,
     resolve_realpath/1,
     resolve_sysfs_realpath/1,
+    read_pci_info/1,
     parse_nvidia_version/1,
     parse_nvidia_information/1,
     parse_mali_gpuinfo/1,
@@ -14,7 +15,8 @@
     detect_amdgpu_is_apu/2,
     kernel_release_at_least/3,
     is_excluded_drm_driver/1,
-    is_excluded_drm_phys/2
+    is_excluded_drm_phys/2,
+    is_known_gpu_drm_driver/1
 ]).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
@@ -1186,8 +1188,8 @@ apply_nvidia_info_field("GPU Firmware", V, Acc) ->
         false -> Acc#{firmware => list_to_binary(V)}
     end;
 apply_nvidia_info_field("Device Minor", V, Acc) ->
-    case safe_non_neg_int(V) of
-        N when is_integer(N) -> Acc#{device_minor => N};
+    case all_digits(V) andalso safe_non_neg_int(V) of
+        N when is_integer(N), N =< 16#ffffffffffffffff -> Acc#{device_minor => N};
         _ -> Acc
     end;
 apply_nvidia_info_field("GPU Excluded", V, Acc) ->
@@ -1370,8 +1372,8 @@ read_pci_info(PciDir) ->
     Pci2 = maybe_put(Pci1, device_id, read_hex_u16(PciDir ++ "/device")),
     Pci3 = maybe_put(Pci2, subsystem_vendor_id, read_hex_u16(PciDir ++ "/subsystem_vendor")),
     Pci4 = maybe_put(Pci3, subsystem_device_id, read_hex_u16(PciDir ++ "/subsystem_device")),
-    Pci5 = maybe_put(Pci4, revision, read_hex_u32(PciDir ++ "/revision")),
-    Pci6 = maybe_put(Pci5, pci_class, read_hex_u32(PciDir ++ "/class")),
+    Pci5 = maybe_put(Pci4, revision, mask_opt_int(read_hex_u32(PciDir ++ "/revision"), 16#ff)),
+    Pci6 = maybe_put(Pci5, pci_class, mask_opt_int(read_hex_u32(PciDir ++ "/class"), 16#ffffff)),
     Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed(PciDir ++ "/current_link_speed")),
     Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
     Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed(PciDir ++ "/max_link_speed")),
@@ -1379,7 +1381,7 @@ read_pci_info(PciDir) ->
     {Pci10, read_numa_node(PciDir)}.
 
 read_pci_link_width(Path) ->
-    case read_dec_int(Path) of
+    case read_u64_dec(Path) of
         N when is_integer(N), N >= 1, N =< 32 -> N;
         _ -> undefined
     end.
@@ -1529,6 +1531,9 @@ read_trimmed(Path) ->
             undefined
     end.
 
+mask_opt_int(N, Mask) when is_integer(N) -> N band Mask;
+mask_opt_int(_, _Mask) -> undefined.
+
 read_hex_u16(Path) ->
     case read_hex_u32(Path) of
         N when is_integer(N) -> N band 16#ffff;
@@ -1546,11 +1551,35 @@ read_hex_u32(Path) ->
                     "0x" ++ Rest -> Rest;
                     _ -> S0
                 end,
-            try list_to_integer(S, 16) of
-                N when N >= 0 -> N;
-                _ -> undefined
-            catch
-                _:_ -> undefined
+            case S of
+                [C | _] when C =/= $+, C =/= $- ->
+                    try list_to_integer(S, 16) of
+                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                        _ -> undefined
+                    catch
+                        _:_ -> undefined
+                    end;
+                _ ->
+                    undefined
+            end
+    end.
+
+read_u64_dec(Path) ->
+    case read_trimmed(Path) of
+        undefined ->
+            undefined;
+        Bin ->
+            S = binary_to_list(Bin),
+            case all_digits(S) of
+                true ->
+                    try list_to_integer(S) of
+                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                        _ -> undefined
+                    catch
+                        _:_ -> undefined
+                    end;
+                false ->
+                    undefined
             end
     end.
 
@@ -1560,14 +1589,15 @@ read_dec_int(Path) ->
             undefined;
         Bin ->
             try list_to_integer(binary_to_list(Bin)) of
-                N -> N
+                N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
+                _ -> undefined
             catch
                 _:_ -> undefined
             end
     end.
 
 read_pos_dec_int(Path) ->
-    case read_dec_int(Path) of
+    case read_u64_dec(Path) of
         N when is_integer(N), N > 0 -> N;
         _ -> undefined
     end.

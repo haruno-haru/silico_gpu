@@ -874,6 +874,116 @@ nested_symlink_realpath_test() ->
         _ = file:del_dir_r(TmpRoot)
     end.
 
+nif_hot_reload_upgrade_test() ->
+    case silico_gpu:nif_loaded() of
+        false ->
+            ok;
+        true ->
+            {silico_gpu_nif, BeamBin, Filename} = code:get_object_code(silico_gpu_nif),
+            {module, silico_gpu_nif} = code:load_binary(silico_gpu_nif, Filename, BeamBin),
+            try
+                ?assertEqual(true, silico_gpu:nif_loaded()),
+                {ok, #{probe := #{method := nif}}} = silico_gpu:probe(#{method => nif})
+            after
+                _ = code:purge(silico_gpu_nif)
+            end
+    end.
+
+pci_mask_and_edge_input_test() ->
+    TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_pci_edge_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ValidDir = filename:join(TmpRoot, "0000:01:00.0"),
+    InvalidDir = filename:join(TmpRoot, "0000:02:00.0"),
+    ok = filelib:ensure_dir(filename:join(ValidDir, "x")),
+    ok = filelib:ensure_dir(filename:join(InvalidDir, "x")),
+    try
+        ok = file:write_file(filename:join(ValidDir, "vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(ValidDir, "device"), <<"0x27b8\n">>),
+        ok = file:write_file(filename:join(ValidDir, "subsystem_vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(ValidDir, "subsystem_device"), <<"0x16ee\n">>),
+        ok = file:write_file(filename:join(ValidDir, "revision"), <<"0x1a2\n">>),
+        ok = file:write_file(filename:join(ValidDir, "class"), <<"0x12030200\n">>),
+        ok = file:write_file(filename:join(ValidDir, "current_link_width"), <<"16\n">>),
+        ok = file:write_file(filename:join(ValidDir, "max_link_width"), <<"+16\n">>),
+        ok = file:write_file(filename:join(ValidDir, "numa_node"), <<"0\n">>),
+
+        {ValidPci, ValidNuma} = silico_gpu_linux_pure:read_pci_info(ValidDir),
+        ?assertEqual(<<"0000:01:00.0">>, maps:get(slot, ValidPci)),
+        ?assertEqual(16#10de, maps:get(vendor_id, ValidPci)),
+        ?assertEqual(16#27b8, maps:get(device_id, ValidPci)),
+        ?assertEqual(16#a2, maps:get(revision, ValidPci)),
+        ?assertEqual(16#030200, maps:get(pci_class, ValidPci)),
+        ?assertEqual(16, maps:get(current_link_width, ValidPci)),
+        ?assertNot(maps:is_key(max_link_width, ValidPci)),
+        ?assertEqual(0, ValidNuma),
+
+        ok = file:write_file(filename:join(InvalidDir, "vendor"), <<"0x+10de\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "device"), <<"0x27b8xyz\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "subsystem_vendor"), <<"0x10000000000000000\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "revision"), <<"-1\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "class"), <<"0x\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "current_link_width"), <<"16x\n">>),
+        ok = file:write_file(filename:join(InvalidDir, "numa_node"), <<"0abc\n">>),
+
+        {InvalidPci, InvalidNuma} = silico_gpu_linux_pure:read_pci_info(InvalidDir),
+        ?assertNot(maps:is_key(vendor_id, InvalidPci)),
+        ?assertNot(maps:is_key(device_id, InvalidPci)),
+        ?assertNot(maps:is_key(subsystem_vendor_id, InvalidPci)),
+        ?assertNot(maps:is_key(revision, InvalidPci)),
+        ?assertNot(maps:is_key(pci_class, InvalidPci)),
+        ?assertNot(maps:is_key(current_link_width, InvalidPci)),
+        ?assertEqual(undefined, InvalidNuma),
+
+        BadMinorInfo = silico_gpu_linux_pure:parse_nvidia_information(<<
+            "Device Minor: \t +0\n"
+            "Bus Location: \t 0000:01:00.0\n"
+        >>),
+        ?assertNot(maps:is_key(device_minor, BadMinorInfo))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+drm_driver_table_source_parity_test() ->
+    CPath = filename:join(["c_src", "silico_gpu_nif.c"]),
+    ErlPath = filename:join(["src", "silico_gpu_linux_pure.erl"]),
+    case filelib:is_regular(CPath) andalso filelib:is_regular(ErlPath) of
+        false ->
+            ok;
+        true ->
+            {ok, CBin} = file:read_file(CPath),
+            {ok, ErlBin} = file:read_file(ErlPath),
+            CExcluded = extract_c_string_array(CBin, <<"static int is_excluded_drm_driver">>, <<"excluded[] = {">>),
+            CKnown = extract_c_string_array(CBin, <<"static int is_known_gpu_drm_driver">>, <<"known[] = {">>),
+            ErlExcluded = extract_erl_clause_bins(ErlBin, <<"is_excluded_drm_driver">>),
+            ErlKnown = extract_erl_clause_bins(ErlBin, <<"is_known_gpu_drm_driver">>),
+            ?assert(length(CExcluded) >= 40),
+            ?assert(length(CKnown) >= 20),
+            ?assertEqual(CExcluded, ErlExcluded),
+            ?assertEqual(CKnown, ErlKnown),
+            lists:foreach(
+                fun(Drv) -> ?assertEqual(true, silico_gpu_linux_pure:is_excluded_drm_driver(Drv)) end,
+                CExcluded
+            ),
+            lists:foreach(
+                fun(Drv) -> ?assertEqual(true, silico_gpu_linux_pure:is_known_gpu_drm_driver(Drv)) end,
+                CKnown
+            )
+    end.
+
+extract_c_string_array(Bin, FnHeader, ArrayMarker) ->
+    {FnPos, _} = binary:match(Bin, FnHeader),
+    AfterFn = binary:part(Bin, FnPos, byte_size(Bin) - FnPos),
+    {ArrPos, ArrLen} = binary:match(AfterFn, ArrayMarker),
+    AfterArr = binary:part(AfterFn, ArrPos + ArrLen, byte_size(AfterFn) - (ArrPos + ArrLen)),
+    {EndPos, _} = binary:match(AfterArr, <<"};">>),
+    Body = binary:part(AfterArr, 0, EndPos),
+    {match, Matches} = re:run(Body, <<"\"([^\"]+)\"">>, [global, {capture, [1], binary}]),
+    lists:sort([M || [M] <- Matches]).
+
+extract_erl_clause_bins(Bin, FnName) ->
+    Pattern = <<"^", FnName/binary, "\\(<<\"([^\"]+)\">>\\) -> true;">>,
+    {match, Matches} = re:run(Bin, Pattern, [global, multiline, {capture, [1], binary}]),
+    lists:sort([M || [M] <- Matches]).
+
 fetch_nif_helper_test() ->
     ScriptPath = filename:join(["scripts", "fetch_nif.erl"]),
     case filelib:is_regular(ScriptPath) of

@@ -173,12 +173,15 @@ static int cf_to_bool(CFTypeRef ref, int *out) {
 }
 
 static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
-    if (!ref || cap == 0) return 0;
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    if (!ref) return 0;
     CFTypeID tid = CFGetTypeID(ref);
     if (tid == CFStringGetTypeID()) {
         if (CFStringGetCString((CFStringRef)ref, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
             return strlen(buf) > 0;
         }
+        buf[0] = '\0';
         return 0;
     }
     if (tid == CFDataGetTypeID()) {
@@ -190,7 +193,11 @@ static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
         memcpy(buf, p, n);
         buf[n] = '\0';
         while (n > 0 && buf[n - 1] == '\0') n--;
-        return n > 0;
+        if (n == 0) {
+            buf[0] = '\0';
+            return 0;
+        }
+        return 1;
     }
     return 0;
 }
@@ -392,7 +399,7 @@ static void probe_macos_accelerators(
             }
 
             CFTypeRef compat_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("compatible"), kCFAllocatorDefault, 0);
-            char compat_buf[128];
+            char compat_buf[128] = "";
             if (compat_ref && cf_to_str(compat_ref, compat_buf, sizeof(compat_buf))) {
                 map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat_buf));
             }
@@ -479,7 +486,7 @@ static void probe_macos_accelerators(
         map_put(env, &dev, "phase", enif_make_uint(env, 1));
         map_put(env, &dev, "priority", enif_make_uint(env, 10));
 
-        char sbuf[256];
+        char sbuf[256] = "";
         char prov_class[128] = "";
         CFTypeRef ref;
 
@@ -755,6 +762,8 @@ static void attach_numa_node(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *
 }
 
 static int read_dt_compatible(const char *dev_dir, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
     char path[PATH_MAX];
     if (!join_path(path, sizeof(path), dev_dir, "/of_node/compatible")) return 0;
     FILE *f = fopen(path, "rb");
@@ -797,6 +806,7 @@ static void read_driver_and_version(
     size_t driver_cap,
     int put_term
 ) {
+    if (driver_out && driver_cap > 0) driver_out[0] = '\0';
     char drv_link[PATH_MAX];
     char drv_name[128] = "";
     if (!join_path(drv_link, sizeof(drv_link), dev_dir, "/driver")) return;
@@ -804,7 +814,7 @@ static void read_driver_and_version(
         if (put_term) map_put(env, dev, "driver", make_bin(env, drv_name));
         if (driver_out && driver_cap > 0) copy_str_bounded(driver_out, driver_cap, drv_name);
         char ver_path[PATH_MAX];
-        char ver_buf[128];
+        char ver_buf[128] = "";
         if (put_term && join_path(ver_path, sizeof(ver_path), dev_dir, "/driver/module/version") &&
             read_file_str(ver_path, ver_buf, sizeof(ver_buf))) {
             map_put(env, dev, "driver_version", make_bin(env, ver_buf));
@@ -933,22 +943,22 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
         if (base && base[1] != '\0') map_put(env, &pci, "slot", make_bin(env, base + 1));
     }
 
-    if (join_path(path, sizeof(path), pci_dir, "/vendor") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/vendor") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "vendor_id", enif_make_uint64(env, uv & 0xffffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/device") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/device") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "device_id", enif_make_uint64(env, uv & 0xffffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/subsystem_vendor") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_vendor") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "subsystem_vendor_id", enif_make_uint64(env, uv & 0xffffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/subsystem_device") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_device") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "subsystem_device_id", enif_make_uint64(env, uv & 0xffffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/revision") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/revision") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "revision", enif_make_uint64(env, uv & 0xffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 0, &uv))
+    if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
 
     if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
@@ -1224,8 +1234,11 @@ static void enrich_linux_amdgpu(
                             memcpy(num, start, nlen);
                             num[nlen] = '\0';
                             if (all_digits_str(num)) {
-                                unsigned long long mhz = strtoull(num, NULL, 10);
-                                if (mhz > 0) {
+                                char *end = NULL;
+                                errno = 0;
+                                unsigned long long mhz = strtoull(num, &end, 10);
+                                if (errno == 0 && end != num && *end == '\0' &&
+                                    mhz > 0 && mhz <= UINT64_MAX / 1000ULL) {
                                     if (min_mhz == 0 || mhz < min_mhz) min_mhz = (uint64_t)mhz;
                                     if (mhz > max_mhz) max_mhz = (uint64_t)mhz;
                                     if (is_cur) cur_mhz = (uint64_t)mhz;
@@ -1293,13 +1306,13 @@ static void enrich_linux_i915(
         char gt_dir[PATH_MAX];
         if (find_i915_gt_dir(card_dir, gt_dir, sizeof(gt_dir))) {
             if (join_path(path, sizeof(path), gt_dir, "/rps_RPn_freq_mhz") &&
-                read_file_u64_base(path, 10, &uv) && uv > 0)
+                read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
                 map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
             if (join_path(path, sizeof(path), gt_dir, "/rps_RP0_freq_mhz") &&
-                read_file_u64_base(path, 10, &uv) && uv > 0)
+                read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
                 map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
             if (!is_suspended && join_path(path, sizeof(path), gt_dir, "/rps_act_freq_mhz") &&
-                read_file_u64_base(path, 10, &uv) && uv > 0)
+                read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
                 map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
         }
     }
@@ -1356,13 +1369,13 @@ static void enrich_linux_xe(
         join_path(freq_dir, sizeof(freq_dir), gt_dir, "/freq0")) {
         /* rpn_freq is cached and zero-wake across all kernels; rp0_freq wakes on 6.10-6.18. */
         if (join_path(path, sizeof(path), freq_dir, "/rpn_freq") &&
-            read_file_u64_base(path, 10, &uv) && uv > 0)
+            read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
             map_put(env, dev, "min_freq_khz", enif_make_uint64(env, uv * 1000ULL));
         if (!is_suspended && join_path(path, sizeof(path), freq_dir, "/rp0_freq") &&
-            read_file_u64_base(path, 10, &uv) && uv > 0)
+            read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
             map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv * 1000ULL));
         if (!is_suspended && join_path(path, sizeof(path), freq_dir, "/act_freq") &&
-            read_file_u64_base(path, 10, &uv) && uv > 0)
+            read_file_u64_base(path, 10, &uv) && uv > 0 && uv <= UINT64_MAX / 1000ULL)
             map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, uv * 1000ULL));
     }
 }
@@ -1721,7 +1734,7 @@ static void probe_linux_kfd(
         if (simd > 0 && simd_per_cu > 0 && (simd % simd_per_cu) == 0) {
             map_put(env, &dev, "compute_units", enif_make_uint64(env, simd / simd_per_cu));
         }
-        if (max_clk > 0) {
+        if (max_clk > 0 && max_clk <= UINT64_MAX / 1000ULL) {
             map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, max_clk * 1000ULL));
         }
         char mb_dir[PATH_MAX];
@@ -1735,7 +1748,12 @@ static void probe_linux_kfd(
             }
         }
 
-        map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, strtoull(ent->d_name, NULL, 10)));
+        char *node_end = NULL;
+        errno = 0;
+        unsigned long long kfd_node_id = strtoull(ent->d_name, &node_end, 10);
+        if (errno == 0 && node_end != ent->d_name && *node_end == '\0') {
+            map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, (uint64_t)kfd_node_id));
+        }
         if (has_kfd_dev) map_put_bin_key(env, &details, "kfd.accessible", enif_make_atom(env, kfd_rw ? "true" : "false"));
         if (simd > 0) map_put_bin_key(env, &details, "kfd.simd_count", enif_make_uint64(env, simd));
         if (wave_size > 0) map_put_bin_key(env, &details, "kfd.wave_front_size", enif_make_uint64(env, wave_size));
@@ -1797,19 +1815,24 @@ static void probe_linux_mali_kbase(
         char path[PATH_MAX], sbuf[256];
         if (join_path(path, sizeof(path), phys_dir, "/gpuinfo") && read_file_str(path, sbuf, sizeof(sbuf))) {
             map_put_bin_key(env, &details, "mali.gpuinfo", make_bin(env, sbuf));
-            char copy[256];
-            copy_str_bounded(copy, sizeof(copy), sbuf);
-            char *save = NULL;
-            char *tok = strtok_r(copy, " \t\r\n", &save);
-            if (tok && tok[0] != '\0') map_put(env, &dev, "model", make_bin(env, tok));
-            char *prev = tok;
-            while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
-                if ((strcmp(tok, "cores") == 0 || strcmp(tok, "core") == 0) && prev && all_digits_str(prev)) {
-                    unsigned long long c = strtoull(prev, NULL, 10);
-                    if (c > 0) map_put(env, &dev, "compute_units", enif_make_uint64(env, (uint64_t)c));
-                    break;
+            char copy[256] = "";
+            if (copy_str_bounded(copy, sizeof(copy), sbuf)) {
+                char *save = NULL;
+                char *tok = strtok_r(copy, " \t\r\n", &save);
+                if (tok && tok[0] != '\0') map_put(env, &dev, "model", make_bin(env, tok));
+                char *prev = tok;
+                while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
+                    if ((strcmp(tok, "cores") == 0 || strcmp(tok, "core") == 0) && prev && all_digits_str(prev)) {
+                        char *cend = NULL;
+                        errno = 0;
+                        unsigned long long c = strtoull(prev, &cend, 10);
+                        if (errno == 0 && cend != prev && *cend == '\0' && c > 0) {
+                            map_put(env, &dev, "compute_units", enif_make_uint64(env, (uint64_t)c));
+                        }
+                        break;
+                    }
+                    prev = tok;
                 }
-                prev = tok;
             }
         }
         if (join_path(path, sizeof(path), phys_dir, "/firmware_node/hid") && read_file_str(path, sbuf, sizeof(sbuf)))
@@ -2116,8 +2139,13 @@ static void probe_linux_nvidia_proc(
             } else if (strcmp(k, "GPU Firmware") == 0) {
                 if (!is_nvidia_placeholder(v)) copy_str_bounded(firmware, sizeof(firmware), v);
             } else if (strcmp(k, "Device Minor") == 0 && all_digits_str(v)) {
-                minor = (uint64_t)strtoull(v, NULL, 10);
-                has_minor = 1;
+                char *mend = NULL;
+                errno = 0;
+                unsigned long long mv = strtoull(v, &mend, 10);
+                if (errno == 0 && mend != v && *mend == '\0') {
+                    minor = (uint64_t)mv;
+                    has_minor = 1;
+                }
             } else if (strcmp(k, "GPU Excluded") == 0) {
                 excluded = (strcasecmp(v, "yes") == 0);
             }
@@ -2151,7 +2179,7 @@ static void probe_linux_nvidia_proc(
             map_put(env, &dev, "pci", pci);
         }
 
-        char name_buf[64];
+        char name_buf[64] = "";
         if (has_minor) {
             snprintf(name_buf, sizeof(name_buf), "nvidia%llu", (unsigned long long)minor);
             char dev_node[64];
@@ -2268,7 +2296,7 @@ static void probe_linux_pci_gpus(
         if (!join_path(cpath, sizeof(cpath), pdir, "/class")) continue;
 
         uint64_t vid = 0, pclass = 0;
-        if (!read_file_u64_base(vpath, 0, &vid) || !read_file_u64_base(cpath, 0, &pclass)) continue;
+        if (!read_file_u64_base(vpath, 16, &vid) || !read_file_u64_base(cpath, 16, &pclass)) continue;
         uint16_t vid16 = (uint16_t)(vid & 0xffffu);
         if (vid16 != 0x10deu && vid16 != 0x1002u && vid16 != 0x8086u) continue;
         uint32_t base_sub = (uint32_t)((pclass >> 8) & 0xffffu);
@@ -2354,10 +2382,14 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
 /* ---------------- NIF Entrypoints ---------------- */
 
 static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
     return enif_make_atom(env, "true");
 }
 
 static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
+    if (argc != 0) return enif_make_badarg(env);
 #if defined(__APPLE__)
     return probe_macos(env);
 #elif defined(__linux__)
@@ -2367,9 +2399,24 @@ static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 #endif
 }
 
+static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)load_info;
+    return 0;
+}
+
+static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)old_priv_data;
+    (void)load_info;
+    return 0;
+}
+
 static ErlNifFunc nif_funcs[] = {
     {"is_loaded", 0, nif_is_loaded, 0},
     {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
-ERL_NIF_INIT(silico_gpu_nif, nif_funcs, NULL, NULL, NULL, NULL)
+ERL_NIF_INIT(silico_gpu_nif, nif_funcs, on_load, NULL, on_upgrade, NULL)
