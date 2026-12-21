@@ -23,6 +23,10 @@
 -define(MAX_U32, 16#ffffffff).
 -define(MAX_U64, 16#ffffffffffffffff).
 -define(MAX_MHZ_FOR_KHZ, (?MAX_U64 div 1000)).
+-define(MAX_NUMERIC_FILE_BYTES, 127).
+-define(MAX_PROC_LINE_BYTES, 511).
+-define(MAX_KFD_KEY_BYTES, 63).
+-define(MAX_KFD_VAL_BYTES, 63).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -787,11 +791,11 @@ parse_kfd_properties(Bin) when is_binary(Bin) ->
     parse_kv_space(Bin).
 
 parse_kv_space(Bin) ->
-    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    Lines = split_bounded_lines(Bin, ?MAX_PROC_LINE_BYTES),
     lists:foldl(
         fun(Line, Acc) ->
-            case string:tokens(binary_to_list(Line), " \t\r") of
-                [K, VStr | _] ->
+            case string:tokens(binary_to_list(Line), " \t") of
+                [K, VStr | _] when length(K) =< ?MAX_KFD_KEY_BYTES, length(VStr) =< ?MAX_KFD_VAL_BYTES ->
                     case parse_u64_dec_str(VStr) of
                         N when is_integer(N) -> Acc#{list_to_binary(K) => N};
                         undefined -> Acc
@@ -1176,13 +1180,13 @@ is_dotted_version(_) ->
 %% Parses /proc/driver/nvidia/gpus/<slot>/information; explicitly drops GPU UUID (PII).
 -spec parse_nvidia_information(binary()) -> map().
 parse_nvidia_information(Bin) when is_binary(Bin) ->
-    Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+    Lines = split_bounded_lines(Bin, ?MAX_PROC_LINE_BYTES),
     lists:foldl(
         fun(Line, Acc) ->
             case binary:split(Line, <<":">>) of
                 [RawK, RawV] ->
-                    K = string:trim(binary_to_list(RawK)),
-                    V = string:trim(binary_to_list(RawV)),
+                    K = binary_to_list(trim_ascii_ws_bytes(RawK)),
+                    V = binary_to_list(trim_ascii_ws_bytes(RawV)),
                     apply_nvidia_info_field(K, V, Acc);
                 _ ->
                     Acc
@@ -1193,7 +1197,7 @@ parse_nvidia_information(Bin) when is_binary(Bin) ->
     ).
 
 is_nvidia_placeholder(V) ->
-    Lower = string:lowercase(V),
+    Lower = ascii_lowercase(V),
     Lower =:= "" orelse Lower =:= "n/a" orelse lists:prefix("??.", V).
 
 apply_nvidia_info_field("GPU UUID", _V, Acc) ->
@@ -1227,7 +1231,7 @@ apply_nvidia_info_field("Device Minor", V, Acc) ->
         undefined -> Acc
     end;
 apply_nvidia_info_field("GPU Excluded", V, Acc) ->
-    Acc#{excluded => string:lowercase(V) =:= "yes"};
+    Acc#{excluded => ascii_lowercase(V) =:= "yes"};
 apply_nvidia_info_field(_, _, Acc) ->
     Acc.
 
@@ -1554,18 +1558,64 @@ list_dir_fold(Dir, Label, Fun) ->
 
 read_trimmed(Path) ->
     case prim_file:read_file(Path) of
-        {ok, Bin} ->
-            case trim_ascii_bytes(Bin) of
-                <<>> ->
-                    undefined;
-                Trimmed ->
-                    case binary:match(Trimmed, <<0>>) of
-                        nomatch -> Trimmed;
-                        _ -> undefined
-                    end
-            end;
+        {ok, Bin} -> trim_and_reject_nul(Bin);
+        _ -> undefined
+    end.
+
+read_trimmed_capped(Path, MaxBytes) ->
+    case prim_file:read_file(Path) of
+        {ok, Bin} when byte_size(Bin) =< MaxBytes -> trim_and_reject_nul(Bin);
+        _ -> undefined
+    end.
+
+trim_and_reject_nul(Bin) ->
+    case trim_ascii_bytes(Bin) of
+        <<>> ->
+            undefined;
+        Trimmed ->
+            case binary:match(Trimmed, <<0>>) of
+                nomatch -> Trimmed;
+                _ -> undefined
+            end
+    end.
+
+split_bounded_lines(Bin, MaxBytes) when is_binary(Bin), is_integer(MaxBytes), MaxBytes >= 0 ->
+    filter_bounded_lines(binary:split(Bin, <<"\n">>, [global]), MaxBytes, []).
+
+filter_bounded_lines([], _MaxBytes, Acc) ->
+    lists:reverse(Acc);
+filter_bounded_lines([Last], MaxBytes, Acc) ->
+    case Last of
+        <<>> ->
+            lists:reverse(Acc);
+        _ when byte_size(Last) > MaxBytes ->
+            lists:reverse(Acc);
         _ ->
-            undefined
+            case binary:match(Last, <<0>>) of
+                nomatch -> lists:reverse([Last | Acc]);
+                _ -> lists:reverse(Acc)
+            end
+    end;
+filter_bounded_lines([Raw | Rest], MaxBytes, Acc) ->
+    Acc1 =
+        case byte_size(Raw) =< MaxBytes andalso binary:match(Raw, <<0>>) =:= nomatch of
+            false ->
+                Acc;
+            true ->
+                case strip_trailing_cr(Raw) of
+                    <<>> -> Acc;
+                    Line -> [Line | Acc]
+                end
+        end,
+    filter_bounded_lines(Rest, MaxBytes, Acc1).
+
+strip_trailing_cr(<<>>) ->
+    <<>>;
+strip_trailing_cr(Bin) ->
+    Len = byte_size(Bin),
+    case binary:at(Bin, Len - 1) of
+        $\r -> binary:part(Bin, 0, Len - 1);
+        _ -> Bin
     end.
 
 trim_ascii_bytes(Bin) ->
@@ -1587,6 +1637,28 @@ trim_ascii_trailing(Bin, Len) ->
         false -> binary:part(Bin, 0, Len)
     end.
 
+trim_ascii_ws_bytes(Bin) ->
+    B1 = trim_ascii_ws_leading(Bin),
+    trim_ascii_ws_trailing(B1, byte_size(B1)).
+
+trim_ascii_ws_leading(<<C, Rest/binary>>)
+  when C =:= $\s; C =:= $\t; C =:= $\n; C =:= $\v; C =:= $\f; C =:= $\r ->
+    trim_ascii_ws_leading(Rest);
+trim_ascii_ws_leading(Bin) ->
+    Bin.
+
+trim_ascii_ws_trailing(_Bin, 0) ->
+    <<>>;
+trim_ascii_ws_trailing(Bin, Len) ->
+    C = binary:at(Bin, Len - 1),
+    case C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse C =:= $\v orelse C =:= $\f orelse C =:= $\r of
+        true -> trim_ascii_ws_trailing(Bin, Len - 1);
+        false -> binary:part(Bin, 0, Len)
+    end.
+
+ascii_lowercase(Str) ->
+    [if C >= $A andalso C =< $Z -> C + 32; true -> C end || C <- Str].
+
 mask_opt_int(N, Mask) when is_integer(N) -> N band Mask;
 mask_opt_int(_, _Mask) -> undefined.
 
@@ -1597,7 +1669,7 @@ read_hex_u16(Path) ->
     end.
 
 read_hex_u32(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined ->
             undefined;
         Bin ->
@@ -1621,13 +1693,13 @@ read_hex_u32(Path) ->
     end.
 
 read_u64_dec(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined -> undefined;
         Bin -> parse_u64_dec_str(binary_to_list(Bin))
     end.
 
 read_dec_int(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined -> undefined;
         Bin -> parse_i64_str(binary_to_list(Bin))
     end.

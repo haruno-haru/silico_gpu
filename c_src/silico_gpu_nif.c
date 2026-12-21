@@ -791,18 +791,61 @@ static int read_file_i64(const char *path, int64_t *out) {
     return parse_i64_str(buf, out);
 }
 
-static int drain_overlong_line(FILE *f, const char *line, size_t cap) {
-    size_t len = strlen(line);
-    if (len == cap - 1 && line[len - 1] != '\n') {
-        int ch;
-        int had_more = 0;
-        while ((ch = fgetc(f)) != EOF) {
-            had_more = 1;
-            if (ch == '\n') break;
+#define MAX_PROC_LINE_BYTES 511
+#define MAX_KFD_KEY_BYTES 63
+#define MAX_KFD_VAL_BYTES 63
+
+static int read_line_bounded(
+    FILE *f,
+    char *buf,
+    size_t cap,
+    size_t *out_len,
+    int *out_truncated,
+    int *out_has_nul
+) {
+    if (buf && cap > 0) buf[0] = '\0';
+    if (out_len) *out_len = 0;
+    if (out_truncated) *out_truncated = 0;
+    if (out_has_nul) *out_has_nul = 0;
+    if (!f || !buf || cap == 0) return 0;
+
+    size_t len = 0;
+    int truncated = 0;
+    int has_nul = 0;
+    int saw_any = 0;
+    int ended_nl = 0;
+    int ch;
+
+    while ((ch = fgetc(f)) != EOF) {
+        saw_any = 1;
+        if (ch == '\n') {
+            ended_nl = 1;
+            break;
         }
-        return had_more;
+        if (ch == '\0') {
+            has_nul = 1;
+        }
+        if (len < cap - 1) {
+            buf[len++] = (char)ch;
+        } else {
+            truncated = 1;
+        }
     }
-    return 0;
+    if (ferror(f)) {
+        buf[0] = '\0';
+        return 0;
+    }
+    if (!saw_any) {
+        return 0;
+    }
+    if (!truncated && ended_nl && len > 0 && buf[len - 1] == '\r') {
+        len--;
+    }
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    if (out_truncated) *out_truncated = truncated;
+    if (out_has_nul) *out_has_nul = has_nul;
+    return 1;
 }
 
 static int parse_kfd_kv_u64_line(const char *line, char *key_out, size_t key_cap, uint64_t *val_out) {
@@ -810,18 +853,18 @@ static int parse_kfd_kv_u64_line(const char *line, char *key_out, size_t key_cap
     key_out[0] = '\0';
     const char *p = line;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0' || *p == '\r' || *p == '\n') return 0;
+    if (*p == '\0') return 0;
     const char *kstart = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    while (*p && *p != ' ' && *p != '\t') p++;
     size_t klen = (size_t)(p - kstart);
     if (klen == 0 || klen >= key_cap) return 0;
     if (*p != ' ' && *p != '\t') return 0;
     while (*p == ' ' || *p == '\t') p++;
     const char *vstart = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    while (*p && *p != ' ' && *p != '\t') p++;
     size_t vlen = (size_t)(p - vstart);
-    if (vlen == 0 || vlen >= 64) return 0;
-    char vbuf[64];
+    if (vlen == 0 || vlen > MAX_KFD_VAL_BYTES) return 0;
+    char vbuf[MAX_KFD_VAL_BYTES + 1];
     memcpy(vbuf, vstart, vlen);
     vbuf[vlen] = '\0';
     uint64_t v = 0;
@@ -1746,21 +1789,23 @@ static uint64_t sum_kfd_fb_vram(const char *mem_banks_dir) {
         if (!join_path3(ppath, sizeof(ppath), mem_banks_dir, "/", ent->d_name)) continue;
         char fpath[PATH_MAX];
         if (!join_path(fpath, sizeof(fpath), ppath, "/properties")) continue;
-        FILE *f = fopen(fpath, "r");
+        FILE *f = fopen(fpath, "rb");
         if (!f) continue;
         int has_heap_type = 0;
         uint64_t heap_type = 0;
         uint64_t size_bytes = 0;
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            if (drain_overlong_line(f, line, sizeof(line))) continue;
-            char key[64];
+        char line[MAX_PROC_LINE_BYTES + 1];
+        size_t line_len = 0;
+        int truncated = 0, has_nul = 0;
+        while (read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+            if (truncated || has_nul || line_len == 0) continue;
+            char key[MAX_KFD_KEY_BYTES + 1];
             uint64_t val = 0;
             if (parse_kfd_kv_u64_line(line, key, sizeof(key), &val)) {
                 if (strcmp(key, "heap_type") == 0) {
                     heap_type = val;
                     has_heap_type = 1;
-                } else if (strcmp(key, "size_in_bytes") == 0 && val > 0) {
+                } else if (strcmp(key, "size_in_bytes") == 0) {
                     size_bytes = val;
                 }
             }
@@ -1799,15 +1844,17 @@ static void probe_linux_kfd(
         if (!join_path3(ndir, sizeof(ndir), nodes_dir, "/", ent->d_name)) continue;
         if (!join_path(ppath, sizeof(ppath), ndir, "/properties")) continue;
 
-        FILE *f = fopen(ppath, "r");
+        FILE *f = fopen(ppath, "rb");
         if (!f) continue;
         uint64_t simd = 0, simd_per_cu = 0, gfx_ver = 0, max_clk = 0;
         uint64_t cpu_cores = 0, wave_size = 0, lds_kb = 0;
         uint64_t render_minor = 0, domain = 0, loc_id = 0;
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            if (drain_overlong_line(f, line, sizeof(line))) continue;
-            char key[64];
+        char line[MAX_PROC_LINE_BYTES + 1];
+        size_t line_len = 0;
+        int truncated = 0, has_nul = 0;
+        while (read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+            if (truncated || has_nul || line_len == 0) continue;
+            char key[MAX_KFD_KEY_BYTES + 1];
             uint64_t val = 0;
             if (parse_kfd_kv_u64_line(line, key, sizeof(key), &val)) {
                 if (strcmp(key, "simd_count") == 0) simd = val;
@@ -2181,11 +2228,15 @@ static int is_dotted_version_str(const char *s) {
     return dots >= 1;
 }
 
+static int is_ascii_space_byte(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
 static void trim_inplace(char *s) {
     char *start = s;
-    while (*start && isspace((unsigned char)*start)) start++;
+    while (*start && is_ascii_space_byte((unsigned char)*start)) start++;
     size_t len = strlen(start);
-    while (len > 0 && isspace((unsigned char)start[len - 1])) len--;
+    while (len > 0 && is_ascii_space_byte((unsigned char)start[len - 1])) len--;
     memmove(s, start, len);
     s[len] = '\0';
 }
@@ -2241,7 +2292,7 @@ static void probe_linux_nvidia_proc(
         if (!join_path3(gdir, sizeof(gdir), gpus_dir, "/", ent->d_name)) continue;
         if (!join_path(ipath, sizeof(ipath), gdir, "/information")) continue;
 
-        FILE *inf = fopen(ipath, "r");
+        FILE *inf = fopen(ipath, "rb");
         if (!inf) continue;
 
         char model[128] = "", vbios[64] = "", bus_type[64] = "", dma_size[64] = "";
@@ -2250,9 +2301,11 @@ static void probe_linux_nvidia_proc(
         uint64_t minor = 0;
         int excluded = 0;
 
-        char line[512];
-        while (fgets(line, sizeof(line), inf)) {
-            if (drain_overlong_line(inf, line, sizeof(line))) continue;
+        char line[MAX_PROC_LINE_BYTES + 1];
+        size_t line_len = 0;
+        int truncated = 0, has_nul = 0;
+        while (read_line_bounded(inf, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+            if (truncated || has_nul || line_len == 0) continue;
             char *colon = strchr(line, ':');
             if (!colon) continue;
             *colon = '\0';

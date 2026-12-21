@@ -970,7 +970,36 @@ pci_mask_and_edge_input_test() ->
         ?assertNot(maps:is_key(current_link_width, EdgePci)),
         ?assertNot(maps:is_key(max_link_width, EdgePci)),
         ?assertNot(maps:is_key(revision, EdgePci)),
-        ?assertEqual(undefined, EdgeNuma)
+        ?assertEqual(undefined, EdgeNuma),
+
+        %% Exact 127-byte numeric file cap parity (127 bytes accepted, 128 bytes rejected)
+        CapOkDir = filename:join(TmpRoot, "0000:05:00.0"),
+        CapOverDir = filename:join(TmpRoot, "0000:06:00.0"),
+        ok = filelib:ensure_dir(filename:join(CapOkDir, "x")),
+        ok = filelib:ensure_dir(filename:join(CapOverDir, "x")),
+        ok = file:write_file(filename:join(CapOkDir, "vendor"), <<(binary:copy(<<" ">>, 121))/binary, "0x10de">>),
+        ok = file:write_file(filename:join(CapOkDir, "device"), <<(binary:copy(<<"0">>, 123))/binary, "27b8">>),
+        ok = file:write_file(filename:join(CapOkDir, "current_link_width"), <<(binary:copy(<<" ">>, 125))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOkDir, "max_link_width"), <<(binary:copy(<<"0">>, 125))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOkDir, "numa_node"), <<(binary:copy(<<" ">>, 126))/binary, "0">>),
+        {CapOkPci, CapOkNuma} = silico_gpu_linux_pure:read_pci_info(CapOkDir),
+        ?assertEqual(16#10de, maps:get(vendor_id, CapOkPci)),
+        ?assertEqual(16#27b8, maps:get(device_id, CapOkPci)),
+        ?assertEqual(16, maps:get(current_link_width, CapOkPci)),
+        ?assertEqual(16, maps:get(max_link_width, CapOkPci)),
+        ?assertEqual(0, CapOkNuma),
+
+        ok = file:write_file(filename:join(CapOverDir, "vendor"), <<(binary:copy(<<" ">>, 122))/binary, "0x10de">>),
+        ok = file:write_file(filename:join(CapOverDir, "device"), <<(binary:copy(<<"0">>, 124))/binary, "27b8">>),
+        ok = file:write_file(filename:join(CapOverDir, "current_link_width"), <<(binary:copy(<<" ">>, 126))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOverDir, "max_link_width"), <<(binary:copy(<<"0">>, 126))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOverDir, "numa_node"), <<(binary:copy(<<" ">>, 127))/binary, "0">>),
+        {CapOverPci, CapOverNuma} = silico_gpu_linux_pure:read_pci_info(CapOverDir),
+        ?assertNot(maps:is_key(vendor_id, CapOverPci)),
+        ?assertNot(maps:is_key(device_id, CapOverPci)),
+        ?assertNot(maps:is_key(current_link_width, CapOverPci)),
+        ?assertNot(maps:is_key(max_link_width, CapOverPci)),
+        ?assertEqual(undefined, CapOverNuma)
     after
         _ = file:del_dir_r(TmpRoot)
     end.
@@ -993,15 +1022,21 @@ numeric_bounds_and_kfd_parser_parity_test() ->
     ?assertEqual(18446744073709551000, maps:get(max_freq_khz, MaxDpm)),
     ?assertEqual(18446744073709551000, maps:get(cur_freq_khz, MaxDpm)),
 
-    %% KFD properties strict unsigned 64-bit parsing (no sign wrap, trailing junk, or u64 overflow)
+    %% KFD properties strict unsigned 64-bit parsing, embedded NUL, bare CR, and value/line caps
+    Val63 = <<(binary:copy(<<"0">>, 62))/binary, "1">>,
+    Val64 = <<(binary:copy(<<"0">>, 63))/binary, "1">>,
     KfdProps = silico_gpu_linux_pure:parse_kfd_properties(<<
-        "simd_count -4\n"
-        "simd_per_cu 12abc\n"
-        "max_engine_clk_fcompute 100x\n"
-        "gfx_target_version +100306\n"
-        "lds_size_in_kb 18446744073709551616\n"
-        "size_in_bytes 9223372036854775808\r\n"
-        "wave_front_size 32\r\n"
+        "simd_count -4\n",
+        "simd_per_cu 12abc\n",
+        "max_engine_clk_fcompute 100x\n",
+        "gfx_target_version +100306\n",
+        "lds_size_in_kb 18446744073709551616\n",
+        "size_in_bytes 9223372036854775808\r\n",
+        "wave_front_size 32\r\n",
+        "domain ", Val63/binary, "\n",
+        "location_id ", Val64/binary, "\n",
+        "drm_render_minor 1", 0, "x\n",
+        "cpu_cores_count\r1\n"
     >>),
     ?assertNot(maps:is_key(<<"simd_count">>, KfdProps)),
     ?assertNot(maps:is_key(<<"simd_per_cu">>, KfdProps)),
@@ -1010,6 +1045,41 @@ numeric_bounds_and_kfd_parser_parity_test() ->
     ?assertNot(maps:is_key(<<"lds_size_in_kb">>, KfdProps)),
     ?assertEqual(9223372036854775808, maps:get(<<"size_in_bytes">>, KfdProps)),
     ?assertEqual(32, maps:get(<<"wave_front_size">>, KfdProps)),
+    ?assertEqual(1, maps:get(<<"domain">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"location_id">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"drm_render_minor">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"cpu_cores_count">>, KfdProps)),
+    ?assertEqual(#{}, silico_gpu_linux_pure:parse_kfd_properties(<<"simd_count 1", 0, "x\n">>)),
+    ?assertEqual(#{}, silico_gpu_linux_pure:parse_kfd_properties(<<"simd_count\r1\n">>)),
+    ?assertEqual(#{}, silico_gpu_linux_pure:parse_kfd_properties(<<"simd_count ", Val64/binary, "\n">>)),
+    ?assertEqual(#{<<"simd_count">> => 1},
+                 silico_gpu_linux_pure:parse_kfd_properties(<<"simd_count 1", (binary:copy(<<" ">>, 499))/binary, "\n">>)),
+    ?assertEqual(#{},
+                 silico_gpu_linux_pure:parse_kfd_properties(<<"simd_count 1", (binary:copy(<<" ">>, 500))/binary, "\n">>)),
+
+    %% NVIDIA /proc information line framing (511-byte pass, 512-byte reject, embedded NUL reject)
+    NvExcl511 = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "GPU Excluded: yes", (binary:copy(<<" ">>, 494))/binary, "\n",
+        "Device Minor: 1", 0, "x\n"
+    >>),
+    ?assertEqual(true, maps:get(excluded, NvExcl511)),
+    ?assertNot(maps:is_key(device_minor, NvExcl511)),
+    NvExcl512 = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "GPU Excluded: yes", (binary:copy(<<" ">>, 495))/binary, "\n"
+    >>),
+    ?assertNot(maps:is_key(excluded, NvExcl512)),
+    NvMinor511Nl = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "Device Minor: ", (binary:copy(<<"0">>, 496))/binary, "1\n"
+    >>),
+    NvMinor511Eof = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "Device Minor: ", (binary:copy(<<"0">>, 496))/binary, "1"
+    >>),
+    NvMinor512Nl = silico_gpu_linux_pure:parse_nvidia_information(<<
+        "Device Minor: ", (binary:copy(<<"0">>, 497))/binary, "1\n"
+    >>),
+    ?assertEqual(1, maps:get(device_minor, NvMinor511Nl)),
+    ?assertEqual(1, maps:get(device_minor, NvMinor511Eof)),
+    ?assertNot(maps:is_key(device_minor, NvMinor512Nl)),
 
     %% Mali gpuinfo strict core-count parsing
     ?assertEqual({<<"Mali-G610">>, undefined},
