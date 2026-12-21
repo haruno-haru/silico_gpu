@@ -151,7 +151,10 @@ is_claimed(Id, Set, List) when is_binary(Id) ->
 merge_raw_devices(A, B) ->
     {DevPath, Accessible} = pick_device_path(A, B),
     Groups = lists:usort(maps:get(iommu_groups, A, []) ++ maps:get(iommu_groups, B, [])),
-    Details = maps:merge(maps:get(details, B, #{}), maps:get(details, A, #{})),
+    DetailsA = maps:get(details, A, #{}),
+    DetailsB = maps:get(details, B, #{}),
+    Details0 = maps:merge(DetailsB, DetailsA),
+    Details = merge_runtime_status_detail(Details0, DetailsA, DetailsB),
     Roles = lists:usort(maps:get(roles, A, []) ++ maps:get(roles, B, [])),
     Pci = merge_opt_map(maps:get(pci, A, undefined), maps:get(pci, B, undefined)),
     Base = #{
@@ -186,6 +189,20 @@ merge_opt_map(A, B) when is_map(A), is_map(B) -> maps:merge(B, A);
 merge_opt_map(A, _) when is_map(A) -> A;
 merge_opt_map(_, B) when is_map(B) -> B;
 merge_opt_map(_, _) -> undefined.
+
+%% Preserve any non-"active" runtime PM status so a higher-priority source that
+%% sampled "active" earlier cannot mask a later "suspended"/"unreadable" sample.
+merge_runtime_status_detail(Details, DetailsA, DetailsB) ->
+    StatusA = opt_nonempty_bin(maps:get(<<"linux.power_runtime_status">>, DetailsA, undefined)),
+    StatusB = opt_nonempty_bin(maps:get(<<"linux.power_runtime_status">>, DetailsB, undefined)),
+    case {StatusA, StatusB} of
+        {<<"active">>, SB} when is_binary(SB), SB =/= <<"active">> ->
+            Details#{<<"linux.power_runtime_status">> => SB};
+        {undefined, SB} when is_binary(SB) ->
+            Details#{<<"linux.power_runtime_status">> => SB};
+        _ ->
+            Details
+    end.
 
 pick_name(A, B) ->
     NA = opt_nonempty_bin(maps:get(name, A, undefined)),
@@ -236,8 +253,18 @@ pick_known_atom(undefined, B) -> B;
 pick_known_atom(A, _B) -> A.
 
 normalize_device(Raw) ->
-    Pci = normalize_pci(maps:get(pci, Raw, undefined)),
-    Details = sanitize_details(maps:get(details, Raw, #{})),
+    RawPci = maps:get(pci, Raw, undefined),
+    Pci = normalize_pci(RawPci),
+    Details0 = maps:without(
+        [
+            <<"pci.upstream_max_link_speed_mts">>,
+            <<"pci.upstream_max_link_width">>,
+            <<"pci.direct_partner_max_link_speed_mts">>,
+            <<"pci.direct_partner_max_link_width">>
+        ],
+        sanitize_details(maps:get(details, Raw, #{}))
+    ),
+    Details = maps:merge(Details0, normalize_pci_upstream(RawPci, Pci)),
     Driver = opt_nonempty_bin(maps:get(driver, Raw, undefined)),
     DriverVersion = opt_nonempty_bin(maps:get(driver_version, Raw, undefined)),
     Bus0 = normalize_bus(maps:get(bus, Raw, unknown)),
@@ -625,6 +652,99 @@ normalize_pci(M) when is_map(M) ->
 normalize_pci(_) ->
     undefined.
 
+%% Pure PCIe root/switch topologies always have an odd number of upstream bridge
+%% ports (1 for root port, 3 for single switch, 5 for two switches, ...). Suppress
+%% upstream bottleneck keys on even hop counts where physical link pairing is ambiguous.
+normalize_pci_upstream(#{upstream_ports := [_ | _] = Hops}, Pci) when length(Hops) rem 2 =:= 1 ->
+    case parse_upstream_hops(Hops, []) of
+        {ok, [{S1, W1} | RestHops]} ->
+            CurS =
+                case Pci of
+                    #{current_link_speed_mts := CS} -> CS;
+                    _ -> undefined
+                end,
+            CurW =
+                case Pci of
+                    #{current_link_width := CW} -> CW;
+                    _ -> undefined
+                end,
+            PartnerOk =
+                (CurS =:= undefined orelse CurS =< S1) andalso
+                (CurW =:= undefined orelse CurW =< W1),
+            case PartnerOk of
+                true ->
+                    PhysicalLinks = [{S1, W1} | pair_upstream_links(RestHops)],
+                    {LimS, LimW} = pick_limiting_upstream_hop(PhysicalLinks),
+                    Base = #{
+                        <<"pci.upstream_max_link_speed_mts">> => LimS,
+                        <<"pci.upstream_max_link_width">> => LimW
+                    },
+                    case {LimS, LimW} =:= {S1, W1} of
+                        true ->
+                            Base;
+                        false ->
+                            Base#{
+                                <<"pci.direct_partner_max_link_speed_mts">> => S1,
+                                <<"pci.direct_partner_max_link_width">> => W1
+                            }
+                    end;
+                false ->
+                    #{}
+            end;
+        _ ->
+            #{}
+    end;
+normalize_pci_upstream(_, _) ->
+    #{}.
+
+%% Fold opposite ends of each higher-hop physical PCIe link (switch upstream port
+%% paired with the upstream downstream/root port) to their negotiated ceiling.
+pair_upstream_links([]) ->
+    [];
+pair_upstream_links([{SA, WA}, {SB, WB} | Rest]) ->
+    [{min(SA, SB), min(WA, WB)} | pair_upstream_links(Rest)].
+
+%% Select the single physical upstream link with the lowest effective PCIe payload
+%% bandwidth (exact integer math; ties keep the nearest link to the GPU).
+pick_limiting_upstream_hop([First | Rest]) ->
+    lists:foldl(
+        fun(Hop, Best) ->
+            case hop_bandwidth_less(Hop, Best) of
+                true -> Hop;
+                false -> Best
+            end
+        end,
+        First,
+        Rest
+    ).
+
+hop_bandwidth_less({SA, WA}, {SB, WB}) ->
+    {NumA, DenA} = pcie_encoding_efficiency(SA),
+    {NumB, DenB} = pcie_encoding_efficiency(SB),
+    SA * WA * NumA * DenB < SB * WB * NumB * DenA.
+
+pcie_encoding_efficiency(SpeedMts) when SpeedMts =< 5000 -> {8, 10};
+pcie_encoding_efficiency(SpeedMts) when SpeedMts =< 32000 -> {128, 130};
+pcie_encoding_efficiency(_SpeedMts) -> {242, 256}.
+
+parse_upstream_hops([], Acc) ->
+    {ok, lists:reverse(Acc)};
+parse_upstream_hops([Hop | Rest], Acc) when is_map(Hop) ->
+    Speed =
+        case opt_pos_int(maps:get(max_link_speed_mts, Hop, undefined)) of
+            undefined -> parse_pci_link_speed_mts(maps:get(max_link_speed_raw, Hop, undefined));
+            V -> V
+        end,
+    Width = opt_pci_link_width(maps:get(max_link_width, Hop, undefined)),
+    case {Speed, Width} of
+        {S, W} when is_integer(S), S > 0, is_integer(W) ->
+            parse_upstream_hops(Rest, [{S, W} | Acc]);
+        _ ->
+            error
+    end;
+parse_upstream_hops(_, _) ->
+    error.
+
 -spec parse_pci_link_speed_mts(term()) -> pos_integer() | undefined.
 parse_pci_link_speed_mts(Bin) when is_binary(Bin) ->
     Str = string:trim(binary_to_list(Bin)),
@@ -633,7 +753,7 @@ parse_pci_link_speed_mts(Bin) when is_binary(Bin) ->
             LowerUnit = string:lowercase(Unit),
             case {parse_decimal_scaled(NumStr, 1000), LowerUnit} of
                 {{ok, Mts}, "gt/s"} when Mts > 0 -> Mts;
-                {{ok, Mts}, "mt/s"} when Mts > 0 -> Mts div 1000;
+                {{ok, Mts}, "mt/s"} when Mts >= 1000 -> Mts div 1000;
                 _ -> undefined
             end;
         _ ->
@@ -661,25 +781,29 @@ format_amd_gfx_version(_) ->
 parse_decimal_scaled(Str, Scale) ->
     case string:split(Str, ".") of
         [IntPart] ->
-            try list_to_integer(IntPart) of
-                I when I >= 0 -> {ok, I * Scale};
-                _ -> error
-            catch
-                _:_ -> error
+            case all_ascii_digits(IntPart) of
+                true -> {ok, list_to_integer(IntPart) * Scale};
+                false -> error
             end;
         [IntPart, FracPart] ->
-            try {list_to_integer(IntPart), list_to_integer(FracPart)} of
-                {I, F} when I >= 0, F >= 0, length(FracPart) >= 1, length(FracPart) =< 6 ->
+            case all_ascii_digits(IntPart) andalso all_ascii_digits(FracPart) andalso
+                 length(FracPart) =< 6 of
+                true ->
+                    I = list_to_integer(IntPart),
+                    F = list_to_integer(FracPart),
                     Denom = pow10(length(FracPart)),
                     {ok, I * Scale + (F * Scale) div Denom};
-                _ ->
+                false ->
                     error
-            catch
-                _:_ -> error
             end;
         _ ->
             error
     end.
+
+all_ascii_digits([_ | _] = S) ->
+    lists:all(fun(C) -> C >= $0 andalso C =< $9 end, S);
+all_ascii_digits(_) ->
+    false.
 
 pow10(0) -> 1;
 pow10(N) -> 10 * pow10(N - 1).
@@ -821,7 +945,7 @@ format_device_line(Idx, Dev) ->
                 maps:get(device_path, Dev, undefined),
                 maps:get(accessible, Dev, undefined)
             ),
-            format_opt_pci(maps:get(pci, Dev, undefined)),
+            format_opt_pci(maps:get(pci, Dev, undefined), maps:get(details, Dev, #{})),
             "state=" ++ atom_to_list(maps:get(state, Dev, unknown)),
             format_opt_driver(
                 maps:get(driver, Dev, undefined),
@@ -895,18 +1019,114 @@ format_opt_dev_path(Path, false) ->
 format_opt_dev_path(Path, _) ->
     "dev=" ++ binary_to_list(Path).
 
-format_opt_pci(#{vendor_id := V, device_id := D} = Pci) ->
+format_opt_pci(#{vendor_id := V, device_id := D} = Pci, Details) ->
     IdStr = lists:flatten(io_lib:format("~4.16.0b:~4.16.0b", [V, D])),
     Link =
         case {maps:get(current_link_speed_mts, Pci, undefined), maps:get(current_link_width, Pci, undefined)} of
-            {S, W} when is_integer(S), is_integer(W) ->
-                lists:flatten(io_lib:format("@~.1fGT/s x~B", [S / 1000.0, W]));
+            {CurS, CurW} when is_integer(CurS), is_integer(CurW) ->
+                CurStr = lists:flatten(io_lib:format("@~.1fGT/s x~B", [CurS / 1000.0, CurW])),
+                CurStr ++ format_pci_link_caps(CurS, CurW, Pci, Details);
             _ ->
                 ""
         end,
     "pci=" ++ IdStr ++ Link;
-format_opt_pci(_) ->
+format_opt_pci(_, _) ->
     "".
+
+format_pci_link_caps(CurS, CurW, Pci, Details) when is_map(Details) ->
+    DevS = opt_pos_int(maps:get(max_link_speed_mts, Pci, undefined)),
+    DevW = opt_pci_link_width(maps:get(max_link_width, Pci, undefined)),
+    UpS = opt_pos_int(maps:get(<<"pci.upstream_max_link_speed_mts">>, Details, undefined)),
+    UpW = opt_pci_link_width(maps:get(<<"pci.upstream_max_link_width">>, Details, undefined)),
+    HasUp = is_integer(UpS) andalso is_integer(UpW),
+    PartnerS = opt_pos_int(maps:get(<<"pci.direct_partner_max_link_speed_mts">>, Details, undefined)),
+    PartnerW = opt_pci_link_width(maps:get(<<"pci.direct_partner_max_link_width">>, Details, undefined)),
+    HasPartner = is_integer(PartnerS) andalso is_integer(PartnerW),
+    Clauses =
+        case {HasPartner, HasUp} of
+            {true, true} ->
+                %% Higher-hop upstream link has strictly lower bandwidth than hop 1.
+                %% Compute direct-link ceiling strictly from endpoint + hop 1; derive path independently.
+                EffS = min_dev_partner(DevS, PartnerS),
+                EffW = min_dev_partner(DevW, PartnerW),
+                MaxDiff = format_opt_link_diff(EffS, EffW, CurS, CurW),
+                ShowPath =
+                    (UpS < CurS orelse UpW < CurW) orelse
+                    (is_integer(EffS) andalso is_integer(EffW) andalso
+                     hop_bandwidth_less({UpS, UpW}, {EffS, EffW})),
+                PathClause =
+                    case ShowPath of
+                        true -> ["path " ++ format_path_link(UpS, UpW, CurS, CurW, EffS, EffW)];
+                        false -> []
+                    end,
+                CardDiff = format_opt_link_diff(DevS, DevW, max_opt(CurS, EffS), max_opt(CurW, EffW)),
+                ["max " ++ MaxDiff || MaxDiff =/= ""] ++
+                    PathClause ++
+                    ["card " ++ CardDiff || CardDiff =/= ""];
+            {false, true} when UpS < CurS orelse UpW < CurW ->
+                %% Higher-hop upstream link below negotiated link without separate hop-1 partner:
+                %% emit path directly from upstream and never synthesize max from it.
+                PathClause = "path " ++ format_path_link(UpS, UpW, CurS, CurW, undefined, undefined),
+                CardDiff = format_opt_link_diff(DevS, DevW, CurS, CurW),
+                [PathClause] ++ ["card " ++ CardDiff || CardDiff =/= ""];
+            {false, true} ->
+                %% Direct link partner (1-hop or hop 1 is itself the limiting upstream link).
+                EffS = min_dev_partner(DevS, UpS),
+                EffW = min_dev_partner(DevW, UpW),
+                MaxDiff = format_opt_link_diff(EffS, EffW, CurS, CurW),
+                CardDiff = format_opt_link_diff(DevS, DevW, max_opt(CurS, EffS), max_opt(CurW, EffW)),
+                ["max " ++ MaxDiff || MaxDiff =/= ""] ++
+                    ["card " ++ CardDiff || CardDiff =/= ""];
+            {_, false} ->
+                EffS =
+                    case HasPartner of
+                        true -> min_dev_partner(DevS, PartnerS);
+                        false -> DevS
+                    end,
+                EffW =
+                    case HasPartner of
+                        true -> min_dev_partner(DevW, PartnerW);
+                        false -> DevW
+                    end,
+                MaxDiff = format_opt_link_diff(EffS, EffW, CurS, CurW),
+                CardDiff = format_opt_link_diff(DevS, DevW, max_opt(CurS, EffS), max_opt(CurW, EffW)),
+                ["max " ++ MaxDiff || MaxDiff =/= ""] ++
+                    ["card " ++ CardDiff || CardDiff =/= ""]
+        end,
+    case Clauses of
+        [] -> "";
+        _ -> " (" ++ string:join(Clauses, ", ") ++ ")"
+    end;
+format_pci_link_caps(_, _, _, _) ->
+    "".
+
+format_opt_link_diff(TargetS, TargetW, RefS, RefW) ->
+    Parts =
+        [format_gts(TargetS) || is_integer(TargetS), TargetS > RefS] ++
+        [lists:flatten(io_lib:format("x~B", [TargetW])) || is_integer(TargetW), TargetW > RefW],
+    string:join(Parts, " ").
+
+format_path_link(UpS, UpW, CurS, CurW, EffS, EffW) ->
+    SpeedUnchanged = (UpS =:= CurS) andalso (EffS =:= undefined orelse EffS =< CurS),
+    WidthUnchanged = (UpW =:= CurW) andalso (EffW =:= undefined orelse EffW =< CurW),
+    if
+        SpeedUnchanged andalso not WidthUnchanged ->
+            lists:flatten(io_lib:format("x~B", [UpW]));
+        WidthUnchanged andalso not SpeedUnchanged ->
+            format_gts(UpS);
+        true ->
+            format_gts(UpS) ++ lists:flatten(io_lib:format(" x~B", [UpW]))
+    end.
+
+format_gts(SpeedMts) ->
+    lists:flatten(io_lib:format("~.1fGT/s", [SpeedMts / 1000.0])).
+
+min_dev_partner(undefined, _Partner) -> undefined;
+min_dev_partner(Dev, undefined) -> Dev;
+min_dev_partner(Dev, Partner) -> min(Dev, Partner).
+
+max_opt(A, undefined) -> A;
+max_opt(A, B) -> max(A, B).
 
 format_opt_driver(undefined, _) ->
     "";
@@ -981,7 +1201,13 @@ opt_pos_int(_) -> undefined.
 opt_non_neg_int(N) when is_integer(N), N >= 0 -> N;
 opt_non_neg_int(_) -> undefined.
 
-opt_pci_link_width(W) when is_integer(W), W >= 1, W =< 32 -> W;
+opt_pci_link_width(1) -> 1;
+opt_pci_link_width(2) -> 2;
+opt_pci_link_width(4) -> 4;
+opt_pci_link_width(8) -> 8;
+opt_pci_link_width(12) -> 12;
+opt_pci_link_width(16) -> 16;
+opt_pci_link_width(32) -> 32;
 opt_pci_link_width(_) -> undefined.
 
 first_defined([]) -> undefined;

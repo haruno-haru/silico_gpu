@@ -7,8 +7,14 @@
     resolve_realpath/1,
     resolve_sysfs_realpath/1,
     read_pci_info/1,
+    read_devfreq/1,
+    read_kgsl_max_gpuclk_fallback/3,
+    check_nvidia_dev_node_paths/2,
+    read_runtime_status_detail/1,
+    format_pci_domain_hex/1,
     parse_nvidia_version/1,
     parse_nvidia_information/1,
+    parse_nvidia_power/1,
     parse_mali_gpuinfo/1,
     parse_amdgpu_pp_dpm_sclk/1,
     parse_kfd_properties/1,
@@ -17,12 +23,14 @@
     kernel_release_at_least/3,
     is_excluded_drm_driver/1,
     is_excluded_drm_phys/2,
-    is_known_gpu_drm_driver/1
+    is_known_gpu_drm_driver/1,
+    should_include_drm/5
 ]).
 
 -define(MAX_U32, 16#ffffffff).
 -define(MAX_U64, 16#ffffffffffffffff).
 -define(MAX_MHZ_FOR_KHZ, (?MAX_U64 div 1000)).
+-define(MAX_SHORT_SYSFS_BYTES, 63).
 -define(MAX_NUMERIC_FILE_BYTES, 127).
 -define(MAX_PROC_LINE_BYTES, 511).
 -define(MAX_KFD_KEY_BYTES, 63).
@@ -189,7 +197,10 @@ handle_drm_group(PhysDir, #{card := CardName, render := RenderName}, KernelGe67,
                 false ->
                     {DAcc, MsmAcc, WAcc};
                 true ->
-                    {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
+                    RtStatus = read_runtime_status(PhysDir),
+                    RtSafe = runtime_status_allows_wake(RtStatus),
+                    IsSuspended = not RtSafe,
+                    {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir, RtSafe),
                     PrimaryName =
                         case RenderName of
                             undefined -> CardName;
@@ -197,13 +208,11 @@ handle_drm_group(PhysDir, #{card := CardName, render := RenderName}, KernelGe67,
                         end,
                     PrimaryNode = "/dev/dri/" ++ PrimaryName,
                     {DevAccess, WNew} = check_dev_node(PrimaryNode),
-                    RtStatus = read_trimmed(PhysDir ++ "/power/runtime_status"),
-                    IsSuspended = RtStatus =:= <<"suspended">>,
 
                     Details0 = #{<<"linux.subsystem">> => <<"drm">>},
                     Details1 = maybe_put_bin(Details0, <<"drm.render_node">>, opt_dri_path(RenderName)),
                     Details2 = maybe_put_bin(Details1, <<"drm.card_node">>, opt_dri_path(CardName)),
-                    Details3 = maybe_put_bin(Details2, <<"linux.power_runtime_status">>, RtStatus),
+                    Details3 = maybe_put_bin(Details2, <<"linux.power_runtime_status">>, runtime_status_detail(RtStatus)),
                     Details4 = maybe_put_bin(Details3, <<"dt.compatible">>, DtCompat),
                     Details5 = maybe_put_bin(Details4, <<"acpi.hid">>, read_trimmed(PhysDir ++ "/firmware_node/hid")),
                     Details6 = maybe_put_bin(Details5, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
@@ -377,19 +386,17 @@ enrich_drm_driver(PhysDir, CardName, <<"i915">>, _Mod, _Bus, IsSuspended, _Kerne
     enrich_i915(PhysDir, CardName, IsSuspended);
 enrich_drm_driver(PhysDir, _CardName, <<"xe">>, _Mod, _Bus, IsSuspended, _KernelGe67) ->
     enrich_xe(PhysDir, IsSuspended);
-enrich_drm_driver(PhysDir, _CardName, Drv, _Mod, pci, _IsSuspended, _KernelGe67)
+enrich_drm_driver(PhysDir, _CardName, Drv, _Mod, pci, IsSuspended, _KernelGe67)
   when Drv =:= <<"nvidia">>; Drv =:= <<"nouveau">>; Drv =:= <<"NovaCore">>; Drv =:= <<"nova-core">> ->
-    Df = read_devfreq(PhysDir),
+    Df = read_devfreq(PhysDir, not IsSuspended),
     Det =
         case has_nonempty_devfreq_dir(PhysDir) of
             true -> #{<<"nvidia.has_devfreq">> => true};
             false -> #{}
         end,
     {Df, Det};
-enrich_drm_driver(PhysDir, _CardName, _Drv, _Mod, soc, _IsSuspended, _KernelGe67) ->
-    {read_devfreq(PhysDir), #{}};
-enrich_drm_driver(PhysDir, _CardName, _Drv, _Mod, _Bus, _IsSuspended, _KernelGe67) ->
-    {read_devfreq(PhysDir), #{}}.
+enrich_drm_driver(PhysDir, _CardName, _Drv, _Mod, _Bus, IsSuspended, _KernelGe67) ->
+    {read_devfreq(PhysDir, not IsSuspended), #{}}.
 
 enrich_amdgpu(PhysDir, IsSuspended, KernelGe67) ->
     Vram = read_pos_dec_int(PhysDir ++ "/mem_info_vram_total"),
@@ -750,12 +757,15 @@ resolve_kfd_phys_id(RenderMinor, Domain, LocId, NodeEntry) ->
         B when is_binary(B) ->
             B;
         undefined ->
-            case LocId > 0 of
+            case LocId > 0 andalso Domain >= 0 andalso Domain =< ?MAX_U32 of
                 true ->
                     Bus = (LocId bsr 8) band 16#ff,
                     Dev = (LocId bsr 3) band 16#1f,
                     Fn = LocId band 16#7,
-                    Slot = lists:flatten(io_lib:format("~4.16.0b:~2.16.0b:~2.16.0b.~1.16.0b", [Domain band 16#ffff, Bus, Dev, Fn])),
+                    Slot = lists:flatten(io_lib:format(
+                        "~s:~2.16.0b:~2.16.0b.~1.16.0b",
+                        [format_pci_domain_hex(Domain), Bus, Dev, Fn]
+                    )),
                     case resolve_sysfs_realpath("/sys/bus/pci/devices/" ++ Slot) of
                         {ok, PciPhys} -> list_to_binary(PciPhys);
                         error -> list_to_binary("kfd:" ++ NodeEntry)
@@ -763,6 +773,14 @@ resolve_kfd_phys_id(RenderMinor, Domain, LocId, NodeEntry) ->
                 false ->
                     list_to_binary("kfd:" ++ NodeEntry)
             end
+    end.
+
+-spec format_pci_domain_hex(non_neg_integer()) -> string().
+format_pci_domain_hex(Dom) when is_integer(Dom), Dom >= 0, Dom =< ?MAX_U32 ->
+    Hex = string:lowercase(integer_to_list(Dom, 16)),
+    case length(Hex) of
+        Len when Len < 4 -> lists:duplicate(4 - Len, $0) ++ Hex;
+        _ -> Hex
     end.
 
 sum_kfd_fb_vram(MemBanksDir) ->
@@ -823,14 +841,15 @@ probe_mali_kbase() ->
                     {ok, PhysDir} ->
                         {Drv, DrvVer} = read_driver_and_version(PhysDir),
                         {DevAccess, WNew} = check_dev_node("/dev/" ++ Entry),
-                        DfMap = read_devfreq(PhysDir),
+                        RtSt = read_runtime_status(PhysDir),
+                        DfMap = read_devfreq(PhysDir, runtime_status_allows_wake(RtSt)),
                         GpuInfoBin = read_trimmed(PhysDir ++ "/gpuinfo"),
                         {ModelOpt, CoresOpt} =
                             case GpuInfoBin of
                                 undefined -> {undefined, undefined};
                                 B -> parse_mali_gpuinfo(B)
                             end,
-                        Details0 = #{<<"linux.subsystem">> => <<"misc">>},
+                        Details0 = maybe_put_bin(#{<<"linux.subsystem">> => <<"misc">>}, <<"linux.power_runtime_status">>, runtime_status_detail(RtSt)),
                         Details1 = maybe_put_bin(Details0, <<"mali.gpuinfo">>, GpuInfoBin),
                         Details2 = maybe_put_bin(Details1, <<"acpi.hid">>, read_trimmed(PhysDir ++ "/firmware_node/hid")),
                         Details3 = maybe_put_bin(Details2, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
@@ -897,7 +916,8 @@ probe_platform_adreno(MsmRenderName) ->
                         {DAcc, WAcc};
                     {ok, PhysDir} ->
                         {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                        DfMap = read_devfreq(PhysDir),
+                        RtSt = read_runtime_status(PhysDir),
+                        DfMap = read_devfreq(PhysDir, runtime_status_allows_wake(RtSt)),
                         {DevAccess, WNew, DrmDet} =
                             case MsmRenderName of
                                 undefined ->
@@ -908,7 +928,11 @@ probe_platform_adreno(MsmRenderName) ->
                                     Key = case lists:prefix("renderD", RN) of true -> <<"drm.render_node">>; false -> <<"drm.card_node">> end,
                                     {DA, WN, #{Key => list_to_binary(NodePath)}}
                             end,
-                        Details0 = maps:merge(#{<<"linux.subsystem">> => <<"platform">>}, DrmDet),
+                        Details0 = maybe_put_bin(
+                            maps:merge(#{<<"linux.subsystem">> => <<"platform">>}, DrmDet),
+                            <<"linux.power_runtime_status">>,
+                            runtime_status_detail(RtSt)
+                        ),
                         Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
                         Details2 = maybe_put_bin(Details1, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
                         Dev0 = maps:merge(DfMap, #{
@@ -947,18 +971,12 @@ probe_kgsl() ->
                     {ok, PhysDir} ->
                         {Drv, DrvVer} = read_driver_and_version(PhysDir),
                         {DevAccess, WNew} = check_dev_node("/dev/" ++ Entry),
-                        Df0 = read_devfreq(PhysDir),
-                        Df1 =
-                            case maps:is_key(max_freq_khz, Df0) of
-                                true -> Df0;
-                                false ->
-                                    case read_pos_dec_int(CDir ++ "/max_gpuclk") of
-                                        Hz when is_integer(Hz), Hz >= 1000000 -> Df0#{max_freq_khz => Hz div 1000};
-                                        _ -> Df0
-                                    end
-                            end,
+                        RtSt = read_runtime_status(PhysDir),
+                        RtSafe = runtime_status_allows_wake(RtSt),
+                        Df0 = read_devfreq(PhysDir, RtSafe),
+                        Df1 = read_kgsl_max_gpuclk_fallback(CDir, Df0, RtSafe),
                         ModelOpt = read_trimmed(CDir ++ "/gpu_model"),
-                        Details0 = #{<<"linux.subsystem">> => <<"kgsl">>},
+                        Details0 = maybe_put_bin(#{<<"linux.subsystem">> => <<"kgsl">>}, <<"linux.power_runtime_status">>, runtime_status_detail(RtSt)),
                         Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
                         Dev0 = maps:merge(Df1, #{
                             id => list_to_binary(PhysDir),
@@ -984,6 +1002,20 @@ probe_kgsl() ->
         end
     end).
 
+-spec read_kgsl_max_gpuclk_fallback(string(), map(), boolean()) -> map().
+read_kgsl_max_gpuclk_fallback(CDir, Df0, true) ->
+    case maps:is_key(max_freq_khz, Df0) of
+        true ->
+            Df0;
+        false ->
+            case read_pos_dec_int(CDir ++ "/max_gpuclk") of
+                Hz when is_integer(Hz), Hz >= 1000000 -> Df0#{max_freq_khz => Hz div 1000};
+                _ -> Df0
+            end
+    end;
+read_kgsl_max_gpuclk_fallback(_CDir, Df0, false) ->
+    Df0.
+
 probe_nvgpu() ->
     %% L4T Jetson platform driver is registered as gk20a (module nvgpu).
     Dir = "/sys/bus/platform/drivers/gk20a",
@@ -998,9 +1030,10 @@ probe_nvgpu() ->
                         {DAcc, WAcc};
                     {ok, PhysDir} ->
                         {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                        DfMap = read_devfreq(PhysDir),
+                        RtSt = read_runtime_status(PhysDir),
+                        DfMap = read_devfreq(PhysDir, runtime_status_allows_wake(RtSt)),
                         {DevAccess, WNew} = check_nvgpu_dev_node(),
-                        Details0 = #{<<"linux.subsystem">> => <<"platform">>},
+                        Details0 = maybe_put_bin(#{<<"linux.subsystem">> => <<"platform">>}, <<"linux.power_runtime_status">>, runtime_status_detail(RtSt)),
                         Details1 = maybe_put_bin(Details0, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
                         Details2 = maybe_put_bin(Details1, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
                         Dev0 = maps:merge(DfMap, #{
@@ -1046,9 +1079,9 @@ probe_nvidia_proc() ->
             _ -> {undefined, undefined}
         end,
     UvmAcc =
-        case file:read_link_info("/dev/nvidia-uvm", [raw]) of
-            {ok, _} -> is_dev_rw("/dev/nvidia-uvm");
-            _ -> undefined
+        case read_char_dev_info("/dev/nvidia-uvm") of
+            {ok, Rw} -> Rw;
+            error -> undefined
         end,
     GpusDir = "/proc/driver/nvidia/gpus",
     list_dir_fold(GpusDir, <<"nvidia_proc">>, fun(SlotEntry, {DAcc, WAcc}) ->
@@ -1058,14 +1091,17 @@ probe_nvidia_proc() ->
                 Info = parse_nvidia_information(InfoBin),
                 SlotBin = maps:get(slot, Info, list_to_binary(SlotEntry)),
                 SlotStr = binary_to_list(SlotBin),
-                {PhysId, PciMap, Numa, Groups, DfMap, HasDevfreq} =
+                {PhysId, PciMap, Numa, Groups, DfMap, HasDevfreq, RtDetail} =
                     case resolve_sysfs_realpath("/sys/bus/pci/devices/" ++ SlotStr) of
                         {ok, PhysDir} ->
-                            {PM, Nm} = read_pci_info(PhysDir),
+                            RtSt = read_runtime_status(PhysDir),
+                            RtSafe = runtime_status_allows_wake(RtSt),
+                            {PM, Nm} = read_pci_info(PhysDir, RtSafe),
+                            Df = read_devfreq(PhysDir, RtSafe),
                             {list_to_binary(PhysDir), PM, Nm, read_iommu_groups(PhysDir),
-                             read_devfreq(PhysDir), has_nonempty_devfreq_dir(PhysDir)};
+                             Df, has_nonempty_devfreq_dir(PhysDir), runtime_status_detail(RtSt)};
                         error ->
-                            {<<"nvidia:", SlotBin/binary>>, #{slot => SlotBin}, undefined, [], #{}, false}
+                            {<<"nvidia:", SlotBin/binary>>, #{slot => SlotBin}, undefined, [], #{}, false, <<"unreadable">>}
                     end,
                 Minor = maps:get(device_minor, Info, undefined),
                 NameBin =
@@ -1086,7 +1122,7 @@ probe_nvidia_proc() ->
                         true -> offline;
                         false -> ready
                     end,
-                Details0 = #{<<"linux.subsystem">> => <<"proc_nvidia">>},
+                Details0 = maybe_put_bin(#{<<"linux.subsystem">> => <<"proc_nvidia">>}, <<"linux.power_runtime_status">>, RtDetail),
                 Details1 = maybe_put(Details0, <<"nvidia.open_kernel_module">>, OpenMod),
                 Details2 = maybe_put_bin(Details1, <<"nvidia.vbios_version">>, maps:get(vbios, Info, undefined)),
                 Details3 = maybe_put_bin(Details2, <<"nvidia.bus_type">>, maps:get(bus_type, Info, undefined)),
@@ -1128,20 +1164,31 @@ probe_nvidia_proc() ->
 
 check_nvidia_dev_node(Minor) when is_integer(Minor), Minor >= 0 ->
     DevPath = "/dev/nvidia" ++ integer_to_list(Minor),
-    case file:read_link_info(DevPath, [raw]) of
-        {ok, _} ->
-            DevRw = is_dev_rw(DevPath),
-            {CtlRw, CtlWarn} =
-                case file:read_link_info("/dev/nvidiactl", [raw]) of
-                    {ok, _} -> {is_dev_rw("/dev/nvidiactl"), []};
-                    {error, _} -> {false, [<<"missing_device_node:/dev/nvidiactl">>]}
-                end,
-            {#{device_path => list_to_binary(DevPath), accessible => DevRw andalso CtlRw}, CtlWarn};
-        {error, _} ->
-            {#{}, [list_to_binary("missing_device_node:" ++ DevPath)]}
-    end;
+    check_nvidia_dev_node_paths(DevPath, "/dev/nvidiactl");
 check_nvidia_dev_node(_) ->
     {#{}, []}.
+
+-spec check_nvidia_dev_node_paths(string(), string()) -> {map(), [binary()]}.
+check_nvidia_dev_node_paths(DevPath, CtlPath) ->
+    case read_char_dev_info(DevPath) of
+        {ok, DevRw} ->
+            {CtlRw, CtlWarn} =
+                case read_char_dev_info(CtlPath) of
+                    {ok, Rw} -> {Rw, []};
+                    error -> {false, [list_to_binary("missing_device_node:" ++ CtlPath)]}
+                end,
+            {#{device_path => list_to_binary(DevPath), accessible => DevRw andalso CtlRw}, CtlWarn};
+        error ->
+            {#{}, [list_to_binary("missing_device_node:" ++ DevPath)]}
+    end.
+
+read_char_dev_info(Path) ->
+    case file:read_file_info(Path, [raw]) of
+        {ok, #file_info{type = device, access = Access}} ->
+            {ok, Access =:= read_write};
+        _ ->
+            error
+    end.
 
 count_nvidia_mig_instances(Minor) when is_integer(Minor), Minor >= 0 ->
     MigDir = "/proc/driver/nvidia/capabilities/gpu" ++ integer_to_list(Minor) ++ "/mig",
@@ -1280,7 +1327,9 @@ probe_pci_gpus() ->
                             error ->
                                 {DAcc, WAcc};
                             {ok, PhysDir} ->
-                                {PciMap, Numa} = read_pci_info(PhysDir),
+                                RtSt = read_runtime_status(PhysDir),
+                                RtSafe = runtime_status_allows_wake(RtSt),
+                                {PciMap, Numa} = read_pci_info(PhysDir, RtSafe),
                                 {Drv, DrvVer} = read_driver_and_version(PhysDir),
                                 State =
                                     case Drv of
@@ -1289,9 +1338,8 @@ probe_pci_gpus() ->
                                         undefined -> unbound;
                                         _ -> ready
                                     end,
-                                RtStatus = read_trimmed(PhysDir ++ "/power/runtime_status"),
                                 Details0 = #{<<"linux.subsystem">> => <<"pci">>},
-                                Details1 = maybe_put_bin(Details0, <<"linux.power_runtime_status">>, RtStatus),
+                                Details1 = maybe_put_bin(Details0, <<"linux.power_runtime_status">>, runtime_status_detail(RtSt)),
                                 Dev0 = #{
                                     id => list_to_binary(PhysDir),
                                     name => list_to_binary(Slot),
@@ -1388,10 +1436,10 @@ resolve_components(Acc, [Part | Rest], Depth) ->
             resolve_components(Candidate, Rest, Depth)
     end.
 
-maybe_pci_attrs(PhysDir) ->
+maybe_pci_attrs(PhysDir, LinkReadsSafe) ->
     case read_link_basename(PhysDir ++ "/subsystem") of
         "pci" ->
-            {PciMap, Numa} = read_pci_info(PhysDir),
+            {PciMap, Numa} = read_pci_info(PhysDir, LinkReadsSafe),
             {pci, PciMap, Numa};
         "platform" ->
             {soc, undefined, read_numa_node(PhysDir)};
@@ -1401,6 +1449,10 @@ maybe_pci_attrs(PhysDir) ->
 
 -spec read_pci_info(string()) -> {map(), non_neg_integer() | undefined}.
 read_pci_info(PciDir) ->
+    LinkReadsSafe = runtime_status_allows_wake(read_runtime_status(PciDir)),
+    read_pci_info(PciDir, LinkReadsSafe).
+
+read_pci_info(PciDir, LinkReadsSafe) ->
     Slot =
         case read_uevent_field(PciDir, <<"PCI_SLOT_NAME=">>) of
             undefined -> list_to_binary(filename:basename(PciDir));
@@ -1413,16 +1465,162 @@ read_pci_info(PciDir) ->
     Pci4 = maybe_put(Pci3, subsystem_device_id, read_hex_u16(PciDir ++ "/subsystem_device")),
     Pci5 = maybe_put(Pci4, revision, mask_opt_int(read_hex_u32(PciDir ++ "/revision"), 16#ff)),
     Pci6 = maybe_put(Pci5, pci_class, mask_opt_int(read_hex_u32(PciDir ++ "/class"), 16#ffffff)),
-    Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed(PciDir ++ "/current_link_speed")),
-    Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
-    Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed(PciDir ++ "/max_link_speed")),
-    Pci10 = maybe_put(Pci9, max_link_width, read_pci_link_width(PciDir ++ "/max_link_width")),
-    {Pci10, read_numa_node(PciDir)}.
+    PciFinal =
+        case LinkReadsSafe of
+            false ->
+                Pci6;
+            true ->
+                Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed_capped(PciDir ++ "/current_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
+                Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
+                Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed_capped(PciDir ++ "/max_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
+                Pci10 = maybe_put(Pci9, max_link_width, read_pci_link_width(PciDir ++ "/max_link_width")),
+                maybe_put(Pci10, upstream_ports, walk_pci_upstream_ports(PciDir))
+        end,
+    {PciFinal, read_numa_node(PciDir)}.
+
+is_valid_pci_link_width(1) -> true;
+is_valid_pci_link_width(2) -> true;
+is_valid_pci_link_width(4) -> true;
+is_valid_pci_link_width(8) -> true;
+is_valid_pci_link_width(12) -> true;
+is_valid_pci_link_width(16) -> true;
+is_valid_pci_link_width(32) -> true;
+is_valid_pci_link_width(_) -> false.
+
+is_pci_host_bus_root_name("pci" ++ Rest) ->
+    case string:split(Rest, ":") of
+        [Dom, Bus] when length(Dom) >= 4, length(Dom) =< 8, length(Bus) =:= 2 ->
+            all_hex_digits(Dom) andalso all_hex_digits(Bus);
+        _ ->
+            false
+    end;
+is_pci_host_bus_root_name(_) ->
+    false.
+
+is_pci_bdf_name(Name) when is_list(Name) ->
+    case string:split(Name, ":") of
+        [Dom, Rest] when length(Dom) >= 4, length(Dom) =< 8 ->
+            case Rest of
+                [B0, B1, $:, D0, D1, $., Fn]
+                  when (D0 =:= $0 orelse D0 =:= $1), Fn >= $0, Fn =< $7 ->
+                    all_hex_digits(Dom) andalso all_hex_digits([B0, B1, D1]);
+                _ ->
+                    false
+            end;
+        _ ->
+            false
+    end;
+is_pci_bdf_name(_) ->
+    false.
+
+-spec read_runtime_status_detail(string()) -> binary() | undefined.
+read_runtime_status_detail(Dir) ->
+    runtime_status_detail(read_runtime_status(Dir)).
+
+read_runtime_status(Dir) ->
+    case prim_file:read_file(Dir ++ "/power/runtime_status") of
+        {error, enoent} ->
+            absent;
+        {error, _} ->
+            unreadable;
+        {ok, Bin} when byte_size(Bin) > ?MAX_SHORT_SYSFS_BYTES ->
+            unreadable;
+        {ok, Bin} ->
+            case binary:match(Bin, <<0>>) of
+                nomatch ->
+                    case trim_ascii_line_ws(Bin) of
+                        <<"active">> -> {active, <<"active">>};
+                        <<"suspended">> -> {non_active, <<"suspended">>};
+                        <<"suspending">> -> {non_active, <<"suspending">>};
+                        <<"resuming">> -> {non_active, <<"resuming">>};
+                        <<"error">> -> {non_active, <<"error">>};
+                        <<"unsupported">> -> {non_active, <<"unsupported">>};
+                        _ -> unreadable
+                    end;
+                _ ->
+                    unreadable
+            end
+    end.
+
+runtime_status_allows_wake(absent) -> true;
+runtime_status_allows_wake({active, _}) -> true;
+runtime_status_allows_wake(_) -> false.
+
+runtime_status_detail(absent) -> undefined;
+runtime_status_detail({active, Val}) -> Val;
+runtime_status_detail({non_active, Val}) -> Val;
+runtime_status_detail(unreadable) -> <<"unreadable">>.
+
+is_pci_removable(Dir) ->
+    read_trimmed_capped(Dir ++ "/removable", ?MAX_SHORT_SYSFS_BYTES) =:= <<"removable">>.
+
+strip_trailing_slashes("/") ->
+    "/";
+strip_trailing_slashes(Path) ->
+    case lists:reverse(Path) of
+        [$/ | Rest] when Rest =/= [] ->
+            strip_trailing_slashes(lists:reverse(Rest));
+        _ ->
+            Path
+    end.
+
+walk_pci_upstream_ports(PciDir) ->
+    case is_pci_removable(PciDir) of
+        true ->
+            undefined;
+        false ->
+            walk_pci_upstream_loop(strip_trailing_slashes(PciDir), 0, [])
+    end.
+
+walk_pci_upstream_loop(Cur, Hops, Acc) ->
+    Parent = filename:dirname(Cur),
+    case Parent =:= Cur orelse Parent =:= "/" orelse Parent =:= "." orelse Parent =:= "" of
+        true ->
+            undefined;
+        false ->
+            Base = filename:basename(Parent),
+            case is_pci_host_bus_root_name(Base) of
+                true ->
+                    case Hops > 0 of
+                        true -> lists:reverse(Acc);
+                        false -> undefined
+                    end;
+                false ->
+                    case Hops < 32 andalso is_pci_bdf_name(Base) of
+                        false ->
+                            undefined;
+                        true ->
+                            case is_pci_removable(Parent) of
+                                true ->
+                                    undefined;
+                                false ->
+                                    case read_hex_u32(Parent ++ "/class") of
+                                        Cls when is_integer(Cls), (((Cls band 16#ffffff) bsr 8) =:= 16#0604) ->
+                                            case runtime_status_allows_wake(read_runtime_status(Parent)) of
+                                                false ->
+                                                    undefined;
+                                                true ->
+                                                    Hop0 = maybe_put(#{}, max_link_speed_raw, read_trimmed_capped(Parent ++ "/max_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
+                                                    Hop1 = maybe_put(Hop0, max_link_width, read_pci_link_width(Parent ++ "/max_link_width")),
+                                                    walk_pci_upstream_loop(Parent, Hops + 1, [Hop1 | Acc])
+                                            end;
+                                        _ ->
+                                            undefined
+                                    end
+                            end
+                    end
+            end
+    end.
 
 read_pci_link_width(Path) ->
     case read_u64_dec(Path) of
-        N when is_integer(N), N >= 1, N =< 32 -> N;
-        _ -> undefined
+        N when is_integer(N) ->
+            case is_valid_pci_link_width(N) of
+                true -> N;
+                false -> undefined
+            end;
+        _ ->
+            undefined
     end.
 
 read_numa_node(Dir) ->
@@ -1457,7 +1655,13 @@ read_iommu_groups(PhysDir) ->
             end
     end.
 
+-spec read_devfreq(string()) -> map().
 read_devfreq(PhysDir) ->
+    read_devfreq(PhysDir, runtime_status_allows_wake(read_runtime_status(PhysDir))).
+
+read_devfreq(_PhysDir, false) ->
+    #{};
+read_devfreq(PhysDir, true) ->
     DfRoot = PhysDir ++ "/devfreq",
     case lists:sort([E || E <- list_dir_entries(DfRoot), hd(E) =/= $.]) of
         [] ->
@@ -1634,6 +1838,25 @@ trim_ascii_trailing(Bin, Len) ->
     C = binary:at(Bin, Len - 1),
     case C =:= $\s orelse C =:= $\t orelse C =:= $\r orelse C =:= $\n orelse C =:= 0 of
         true -> trim_ascii_trailing(Bin, Len - 1);
+        false -> binary:part(Bin, 0, Len)
+    end.
+
+trim_ascii_line_ws(Bin) ->
+    B1 = trim_ascii_line_ws_leading(Bin),
+    trim_ascii_line_ws_trailing(B1, byte_size(B1)).
+
+trim_ascii_line_ws_leading(<<C, Rest/binary>>)
+  when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n ->
+    trim_ascii_line_ws_leading(Rest);
+trim_ascii_line_ws_leading(Bin) ->
+    Bin.
+
+trim_ascii_line_ws_trailing(_Bin, 0) ->
+    <<>>;
+trim_ascii_line_ws_trailing(Bin, Len) ->
+    C = binary:at(Bin, Len - 1),
+    case C =:= $\s orelse C =:= $\t orelse C =:= $\r orelse C =:= $\n of
+        true -> trim_ascii_line_ws_trailing(Bin, Len - 1);
         false -> binary:part(Bin, 0, Len)
     end.
 

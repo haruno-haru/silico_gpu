@@ -47,10 +47,12 @@ live_host_probe_and_parity_test() ->
             ?assertEqual(length(NifDevs), length(PureDevs)),
             lists:foreach(
                 fun({D1, D2}) ->
-                    %% cur_freq_khz is live DVFS state and may shift between consecutive probes;
-                    %% verify presence matches and every other field is byte-for-byte identical.
+                    %% cur_freq_khz and current_link_* reflect live DVFS/ASPM state and may
+                    %% shift between consecutive probes; verify presence matches and every
+                    %% other field is byte-for-byte identical.
                     ?assertEqual(maps:is_key(cur_freq_khz, D1), maps:is_key(cur_freq_khz, D2)),
-                    ?assertEqual(maps:remove(cur_freq_khz, D1), maps:remove(cur_freq_khz, D2))
+                    assert_pci_live_key_presence(D1, D2),
+                    ?assertEqual(strip_live_device_fields(D1), strip_live_device_fields(D2))
                 end,
                 lists:zip(NifDevs, PureDevs)
             ),
@@ -1166,6 +1168,890 @@ fetch_nif_helper_test() ->
 is_escript_pragma(<<"%%!", _/binary>>) -> true;
 is_escript_pragma(_) -> false.
 
+pcie_d3cold_gate_and_upstream_bridge_test() ->
+    TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_pcie_up_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    try
+        %% 1. D3cold runtime_status gate: non-"active", empty, NUL, truncated, and unreadable
+        %%    states must fail closed and skip all 4 link files and upstream walk.
+        SuspBridge = filename:join([TmpRoot, "susp", "pci0000:00", "0000:00:02.4"]),
+        SuspGpu = filename:join(SuspBridge, "0000:06:00.0"),
+        ok = filelib:ensure_dir(filename:join([SuspGpu, "power", "x"])),
+        ok = file:write_file(filename:join(SuspBridge, "class"), <<"0x060400\n">>),
+        ok = file:write_file(filename:join(SuspBridge, "max_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(SuspBridge, "max_link_width"), <<"32\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "device"), <<"0x2b85\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "class"), <<"0x030000\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "current_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "current_link_width"), <<"16\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "max_link_speed"), <<"32.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(SuspGpu, "max_link_width"), <<"16\n">>),
+        RtPath = filename:join([SuspGpu, "power", "runtime_status"]),
+        lists:foreach(
+            fun(BadRt) ->
+                ok = file:write_file(RtPath, BadRt),
+                {BlockedPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+                ?assertEqual(16#10de, maps:get(vendor_id, BlockedPci)),
+                ?assertEqual(16#2b85, maps:get(device_id, BlockedPci)),
+                ?assertNot(maps:is_key(current_link_speed_raw, BlockedPci)),
+                ?assertNot(maps:is_key(current_link_width, BlockedPci)),
+                ?assertNot(maps:is_key(max_link_speed_raw, BlockedPci)),
+                ?assertNot(maps:is_key(max_link_width, BlockedPci)),
+                ?assertNot(maps:is_key(upstream_ports, BlockedPci))
+            end,
+            [
+                <<"suspended\n">>,
+                <<"suspending\n">>,
+                <<"resuming\n">>,
+                <<"error\n">>,
+                <<"unsupported\n">>,
+                <<"unexpected\n">>,
+                <<"active\nextra\n">>,
+                <<16#ff, 16#fe, "\n">>,
+                <<>>,
+                <<"   \t\n">>,
+                <<"active", 0, "\n">>,
+                binary:copy(<<"a">>, 70)
+            ]
+        ),
+        %% Unknown, multiline, and non-UTF-8 runtime_status values map to UTF-8 "unreadable"
+        %% so downstream JSON/UTF-8 encoders never fail on raw sysfs bytes.
+        lists:foreach(
+            fun(BadRtVal) ->
+                ok = file:write_file(RtPath, BadRtVal),
+                RtDet = silico_gpu_linux_pure:read_runtime_status_detail(SuspGpu),
+                ?assertEqual(<<"unreadable">>, RtDet),
+                ?assert(is_binary(unicode:characters_to_binary(RtDet))),
+                RtSnap = silico_gpu:normalize_raw(#{
+                    os => linux, arch => x86_64,
+                    raw_devices => [#{
+                        id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"nvidia0">>,
+                        bus => pci, driver => <<"nvidia">>, state => ready,
+                        details => #{<<"linux.power_runtime_status">> => RtDet}
+                    }]
+                }, pure_erlang),
+                case code:ensure_loaded(json) of
+                    {module, json} ->
+                        Encoded = iolist_to_binary(json:encode(RtSnap)),
+                        ?assertNotEqual(nomatch, binary:match(Encoded, <<"\"unreadable\"">>));
+                    _ ->
+                        ok
+                end
+            end,
+            [<<"unexpected\n">>, <<"active\nextra\n">>, <<16#ff, 16#fe, "\n">>]
+        ),
+        %% Unreadable runtime_status (EACCES when non-root) also fails closed.
+        ok = file:write_file(RtPath, <<"active\n">>),
+        ok = file:change_mode(RtPath, 8#0000),
+        try
+            case prim_file:read_file(RtPath) of
+                {error, eacces} ->
+                    {EaccesPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+                    ?assertNot(maps:is_key(current_link_speed_raw, EaccesPci)),
+                    ?assertNot(maps:is_key(upstream_ports, EaccesPci));
+                _ ->
+                    ok
+            end
+        after
+            _ = file:change_mode(RtPath, 8#0644)
+        end,
+
+        %% ENOTDIR (<gpu>/power is a regular file) must fail closed as "unreadable" (not absent).
+        EnotdirBr = filename:join([TmpRoot, "enotdir", "pci0000:00", "0000:00:02.4"]),
+        EnotdirGpu = filename:join(EnotdirBr, "0000:06:00.0"),
+        ok = filelib:ensure_dir(filename:join(EnotdirGpu, "x")),
+        ok = file:write_file(filename:join(EnotdirBr, "class"), <<"0x060400\n">>),
+        ok = file:write_file(filename:join(EnotdirBr, "max_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(EnotdirBr, "max_link_width"), <<"16\n">>),
+        ok = file:write_file(filename:join(EnotdirGpu, "vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(EnotdirGpu, "power"), <<"not-a-dir\n">>),
+        ok = file:write_file(filename:join(EnotdirGpu, "current_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(EnotdirGpu, "current_link_width"), <<"16\n">>),
+        ?assertEqual(<<"unreadable">>, silico_gpu_linux_pure:read_runtime_status_detail(EnotdirGpu)),
+        {EnotdirPci, _} = silico_gpu_linux_pure:read_pci_info(EnotdirGpu),
+        ?assertNot(maps:is_key(current_link_speed_raw, EnotdirPci)),
+        ?assertNot(maps:is_key(upstream_ports, EnotdirPci)),
+
+        %% Suspended or unreadable SoC/non-PCI devices must skip devfreq clock reads uniformly.
+        SocGpu = filename:join([TmpRoot, "soc", "fb000000.gpu"]),
+        ok = filelib:ensure_dir(filename:join([SocGpu, "devfreq", "gpu0", "x"])),
+        ok = filelib:ensure_dir(filename:join([SocGpu, "power", "x"])),
+        ok = file:write_file(filename:join([SocGpu, "devfreq", "gpu0", "available_frequencies"]), <<"300000000 1000000000\n">>),
+        ok = file:write_file(filename:join([SocGpu, "devfreq", "gpu0", "min_freq"]), <<"300000000\n">>),
+        ok = file:write_file(filename:join([SocGpu, "devfreq", "gpu0", "max_freq"]), <<"1000000000\n">>),
+        ok = file:write_file(filename:join([SocGpu, "devfreq", "gpu0", "cur_freq"]), <<"600000000\n">>),
+        ok = file:write_file(filename:join([SocGpu, "power", "runtime_status"]), <<"suspended\n">>),
+        ?assertEqual(#{}, silico_gpu_linux_pure:read_devfreq(SocGpu)),
+        ok = file:write_file(filename:join([SocGpu, "power", "runtime_status"]), <<>>),
+        ?assertEqual(#{}, silico_gpu_linux_pure:read_devfreq(SocGpu)),
+        ok = file:write_file(filename:join([SocGpu, "power", "runtime_status"]), <<"active\n">>),
+        ?assertEqual(
+            #{min_freq_khz => 300000, max_freq_khz => 1000000, cur_freq_khz => 600000},
+            silico_gpu_linux_pure:read_devfreq(SocGpu)
+        ),
+
+        %% KGSL max_gpuclk fallback obeys the same runtime-PM gate as devfreq.
+        KgslDir = filename:join([TmpRoot, "kgsl", "kgsl-3d0"]),
+        ok = filelib:ensure_dir(filename:join(KgslDir, "x")),
+        ok = file:write_file(filename:join(KgslDir, "max_gpuclk"), <<"950000000\n">>),
+        ?assertEqual(#{}, silico_gpu_linux_pure:read_kgsl_max_gpuclk_fallback(KgslDir, #{}, false)),
+        ?assertEqual(#{max_freq_khz => 950000}, silico_gpu_linux_pure:read_kgsl_max_gpuclk_fallback(KgslDir, #{}, true)),
+        ?assertEqual(
+            #{max_freq_khz => 1200000},
+            silico_gpu_linux_pure:read_kgsl_max_gpuclk_fallback(KgslDir, #{max_freq_khz => 1200000}, true)
+        ),
+
+        %% NVIDIA device-node checks require real character devices (type = device); regular files,
+        %% directories, and symlinks to non-devices never pass as accessible NVIDIA nodes.
+        DevRoot = filename:join(TmpRoot, "fake_dev"),
+        DevReg = filename:join(DevRoot, "nvidia_reg"),
+        DevDir = filename:join(DevRoot, "nvidia_dir"),
+        DevLinkReg = filename:join(DevRoot, "nvidia_link_reg"),
+        DevBroken = filename:join(DevRoot, "nvidia_broken"),
+        DevChr = filename:join(DevRoot, "nvidia0"),
+        CtlChr = filename:join(DevRoot, "nvidiactl"),
+        ok = filelib:ensure_dir(filename:join(DevDir, "x")),
+        ok = file:write_file(DevReg, <<"fake\n">>),
+        ok = file:change_mode(DevReg, 8#0666),
+        ok = file:make_symlink(DevReg, DevLinkReg),
+        ok = file:make_symlink("/nonexistent_silico_gpu_target", DevBroken),
+        ok = file:make_symlink("/dev/null", DevChr),
+        ok = file:make_symlink("/dev/null", CtlChr),
+        lists:foreach(
+            fun(BadPath) ->
+                ExpWarn = list_to_binary("missing_device_node:" ++ BadPath),
+                ?assertEqual({#{}, [ExpWarn]}, silico_gpu_linux_pure:check_nvidia_dev_node_paths(BadPath, CtlChr))
+            end,
+            [DevReg, DevDir, DevLinkReg, DevBroken]
+        ),
+        ?assertEqual(
+            {#{device_path => list_to_binary(DevChr), accessible => true}, []},
+            silico_gpu_linux_pure:check_nvidia_dev_node_paths(DevChr, CtlChr)
+        ),
+        ?assertEqual(
+            {#{device_path => list_to_binary(DevChr), accessible => false}, [list_to_binary("missing_device_node:" ++ DevReg)]},
+            silico_gpu_linux_pure:check_nvidia_dev_node_paths(DevChr, DevReg)
+        ),
+        ?assertEqual(
+            {#{device_path => list_to_binary(DevChr), accessible => false}, [list_to_binary("missing_device_node:" ++ DevDir)]},
+            silico_gpu_linux_pure:check_nvidia_dev_node_paths(DevChr, DevDir)
+        ),
+
+        %% Changing runtime_status to active unlocks both endpoint link attributes and upstream walk.
+        ok = file:write_file(RtPath, <<"active\n">>),
+        {ActPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+        ?assertEqual(<<"16.0 GT/s PCIe">>, maps:get(current_link_speed_raw, ActPci)),
+        ?assertEqual(16, maps:get(current_link_width, ActPci)),
+        ?assertEqual(<<"32.0 GT/s PCIe">>, maps:get(max_link_speed_raw, ActPci)),
+        ?assertEqual(16, maps:get(max_link_width, ActPci)),
+        ?assertEqual([#{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 32}],
+                     maps:get(upstream_ports, ActPci)),
+
+        %% Endpoint link width validation matches bridge width validation (rejects non-PCIe widths like 3).
+        ok = file:write_file(filename:join(SuspGpu, "current_link_width"), <<"3\n">>),
+        {BadWidthPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+        ?assertNot(maps:is_key(current_link_width, BadWidthPci)),
+        ok = file:write_file(filename:join(SuspGpu, "current_link_width"), <<"16\n">>),
+
+        %% Suspended or unreadable upstream bridge aborts walk without touching its link files.
+        ok = filelib:ensure_dir(filename:join([SuspBridge, "power", "x"])),
+        ok = file:write_file(filename:join([SuspBridge, "power", "runtime_status"]), <<"suspended\n">>),
+        {BridgeSuspPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+        ?assertNot(maps:is_key(upstream_ports, BridgeSuspPci)),
+        ok = file:write_file(filename:join([SuspBridge, "power", "runtime_status"]), <<>>),
+        {BridgeEmptyPci, _} = silico_gpu_linux_pure:read_pci_info(SuspGpu),
+        ?assertNot(maps:is_key(upstream_ports, BridgeEmptyPci)),
+
+        %% 2. Multi-hop PCIe switch (nearest-first ordering, limiting physical hop by effective bandwidth).
+        SwRoot = filename:join([TmpRoot, "sw", "pci0000:00"]),
+        SwHop3 = filename:join(SwRoot, "0000:00:01.0"),
+        SwHop2 = filename:join(SwHop3, "0000:01:00.0"),
+        SwHop1 = filename:join(SwHop2, "0000:02:01.0"),
+        SwGpu = filename:join(SwHop1, "0000:03:00.0"),
+        ok = filelib:ensure_dir(filename:join(SwGpu, "x")),
+        lists:foreach(
+            fun({Dir, Spd, Wid}) ->
+                ok = file:write_file(filename:join(Dir, "class"), <<"0x060400\n">>),
+                ok = file:write_file(filename:join(Dir, "max_link_speed"), Spd),
+                ok = file:write_file(filename:join(Dir, "max_link_width"), Wid)
+            end,
+            [
+                {SwHop3, <<"32.0 GT/s PCIe\n">>, <<"16\n">>},
+                {SwHop2, <<"16.0 GT/s PCIe\n">>, <<"16\n">>},
+                {SwHop1, <<"32.0 GT/s PCIe\n">>, <<"4\n">>}
+            ]
+        ),
+        ok = file:write_file(filename:join(SwGpu, "vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(SwGpu, "device"), <<"0x2b85\n">>),
+        ok = file:write_file(filename:join(SwGpu, "class"), <<"0x030000\n">>),
+        ok = file:write_file(filename:join(SwGpu, "current_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(SwGpu, "current_link_width"), <<"4\n">>),
+        ok = file:write_file(filename:join(SwGpu, "max_link_speed"), <<"32.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(SwGpu, "max_link_width"), <<"16\n">>),
+        ok = file:write_file(filename:join(SwGpu, "removable"), <<"fixed\n">>),
+        {SwPci, _} = silico_gpu_linux_pure:read_pci_info(SwGpu),
+        ?assertEqual([
+            #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4},
+            #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+            #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16}
+        ], maps:get(upstream_ports, SwPci)),
+
+        %% Limiting hop is Hop 1 (32 GT/s x4, ~15.75 GB/s), not a synthetic 16 GT/s x4 combination.
+        SwSnap = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{id => list_to_binary(SwGpu), name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>, state => ready, pci => SwPci}]
+        }, pure_erlang),
+        #{devices := [SwDev]} = SwSnap,
+        ?assertNot(maps:is_key(upstream_ports, maps:get(pci, SwDev))),
+        ?assertEqual(32000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, SwDev))),
+        ?assertEqual(4, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, SwDev))),
+
+        %% Encoding efficiency selects the slower payload hop across valid 3-hop switch chains:
+        %% Gen3 x8 (128/130) < Gen2 x16 (8/10), Gen6 x4 (242/256) < Gen5 x8 (128/130);
+        %% equal payload ties keep the nearest link (hop 1) without emitting direct_partner keys.
+        #{devices := [EffGen3Dev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>,
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{
+                    slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                    current_link_speed_raw => <<"5.0 GT/s PCIe">>, current_link_width => 16,
+                    upstream_ports => [
+                        #{max_link_speed_raw => <<"5.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8},
+                        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8}
+                    ]
+                }
+            }]
+        }, nif),
+        ?assertEqual(8000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, EffGen3Dev))),
+        ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, EffGen3Dev))),
+        ?assertEqual(5000, maps:get(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, EffGen3Dev))),
+        ?assertEqual(16, maps:get(<<"pci.direct_partner_max_link_width">>, maps:get(details, EffGen3Dev))),
+
+        #{devices := [EffGen6Dev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>,
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{
+                    slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                    current_link_speed_raw => <<"32.0 GT/s PCIe">>, current_link_width => 8,
+                    upstream_ports => [
+                        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+                        #{max_link_speed_raw => <<"64.0 GT/s PCIe">>, max_link_width => 4},
+                        #{max_link_speed_raw => <<"64.0 GT/s PCIe">>, max_link_width => 4}
+                    ]
+                }
+            }]
+        }, nif),
+        ?assertEqual(64000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, EffGen6Dev))),
+        ?assertEqual(4, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, EffGen6Dev))),
+        ?assertEqual(32000, maps:get(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, EffGen6Dev))),
+        ?assertEqual(8, maps:get(<<"pci.direct_partner_max_link_width">>, maps:get(details, EffGen6Dev))),
+
+        #{devices := [TieDev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>,
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{
+                    slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                    current_link_speed_raw => <<"32.0 GT/s PCIe">>, current_link_width => 8,
+                    upstream_ports => [
+                        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16}
+                    ]
+                }
+            }]
+        }, nif),
+        ?assertEqual(32000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, TieDev))),
+        ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, TieDev))),
+        ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, TieDev))),
+        ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_width">>, maps:get(details, TieDev))),
+
+        %% Even hop counts (2 or 4 bridges, e.g. PCIe-to-PCI bridge chains with ambiguous link pairing)
+        %% suppress upstream bottleneck keys cleanly.
+        lists:foreach(
+            fun({CurPci, EvenHops}) ->
+                #{devices := [EvenDev]} = silico_gpu:normalize_raw(#{
+                    os => linux, arch => x86_64,
+                    raw_devices => [#{
+                        id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>,
+                        bus => pci, driver => <<"nvidia">>, state => ready,
+                        pci => CurPci#{upstream_ports => EvenHops}
+                    }]
+                }, nif),
+                ?assertNot(maps:is_key(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, EvenDev))),
+                ?assertNot(maps:is_key(<<"pci.upstream_max_link_width">>, maps:get(details, EvenDev))),
+                ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, EvenDev))),
+                ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_width">>, maps:get(details, EvenDev)))
+            end,
+            [
+                {
+                    #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+                    [
+                        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 1},
+                        #{max_link_speed_raw => <<"2.5 GT/s PCIe">>, max_link_width => 4}
+                    ]
+                },
+                {
+                    #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                      current_link_speed_raw => <<"16.0 GT/s PCIe">>, current_link_width => 16},
+                    [
+                        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 8}
+                    ]
+                },
+                {
+                    #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                      current_link_speed_raw => <<"16.0 GT/s PCIe">>, current_link_width => 16},
+                    [
+                        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 8}
+                    ]
+                }
+            ]
+        ),
+
+        %% Sub-1 MT/s and signed/malformed speed strings must be rejected cleanly.
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<"0.5 MT/s">>)),
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<"-0.5 GT/s">>)),
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<"+5 GT/s">>)),
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<"2.+5 GT/s">>)),
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<"2.-5 GT/s">>)),
+        ?assertEqual(undefined, silico_gpu_normalize:parse_pci_link_speed_mts(<<".5 GT/s">>)),
+        ?assertEqual(2500, silico_gpu_normalize:parse_pci_link_speed_mts(<<"2500 MT/s">>)),
+
+        %% 32-bit PCI domain formatting preserves domains > 0xffff (e.g. VMD 0x10000).
+        ?assertEqual("0000", silico_gpu_linux_pure:format_pci_domain_hex(0)),
+        ?assertEqual("10000", silico_gpu_linux_pure:format_pci_domain_hex(16#10000)),
+        ?assertEqual("ffffffff", silico_gpu_linux_pure:format_pci_domain_hex(16#ffffffff)),
+
+        %% Caller-supplied pci.upstream_* and pci.direct_partner_* keys are stripped when upstream_ports is absent.
+        #{devices := [StrippedUpDev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>,
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2b85, current_link_width => 3},
+                details => #{
+                    <<"pci.upstream_max_link_speed_mts">> => 16000,
+                    <<"pci.upstream_max_link_width">> => 16,
+                    <<"pci.direct_partner_max_link_speed_mts">> => 32000,
+                    <<"pci.direct_partner_max_link_width">> => 16
+                }
+            }]
+        }, nif),
+        ?assertNot(maps:is_key(current_link_width, maps:get(pci, StrippedUpDev))),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, StrippedUpDev))),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_width">>, maps:get(details, StrippedUpDev))),
+        ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, StrippedUpDev))),
+        ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_width">>, maps:get(details, StrippedUpDev))),
+
+        %% 3. Tunneled Thunderbolt/USB4 GPU or removable upstream bridge skips upstream walk.
+        ok = file:write_file(filename:join(SwGpu, "removable"), <<"removable\n">>),
+        {TbPci, _} = silico_gpu_linux_pure:read_pci_info(SwGpu),
+        ?assertNot(maps:is_key(upstream_ports, TbPci)),
+        ok = file:write_file(filename:join(SwGpu, "removable"), <<"fixed\n">>),
+        ok = file:write_file(filename:join(SwHop2, "removable"), <<"removable\n">>),
+        {TbBridgePci, _} = silico_gpu_linux_pure:read_pci_info(SwGpu),
+        ?assertNot(maps:is_key(upstream_ports, TbBridgePci)),
+        ok = file:write_file(filename:join(SwHop2, "removable"), <<"fixed\n">>),
+
+        %% 4. Flat root-bus device (0 bridge hops) omits upstream_ports.
+        FlatGpu = filename:join([TmpRoot, "flat", "pci0000:00", "0000:00:03.0"]),
+        ok = filelib:ensure_dir(filename:join(FlatGpu, "x")),
+        ok = file:write_file(filename:join(FlatGpu, "vendor"), <<"0x10de\n">>),
+        {FlatPci, _} = silico_gpu_linux_pure:read_pci_info(FlatGpu),
+        ?assertNot(maps:is_key(upstream_ports, FlatPci)),
+
+        %% 5. Non-bridge parent (0x060000) aborts walk and omits upstream_ports.
+        BadBr = filename:join([TmpRoot, "nonbr", "pci0000:00", "0000:00:04.0"]),
+        BadGpu = filename:join(BadBr, "0000:05:00.0"),
+        ok = filelib:ensure_dir(filename:join(BadGpu, "x")),
+        ok = file:write_file(filename:join(BadBr, "class"), <<"0x060000\n">>),
+        ok = file:write_file(filename:join(BadBr, "max_link_speed"), <<"16.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(BadBr, "max_link_width"), <<"16\n">>),
+        {NonBrPci, _} = silico_gpu_linux_pure:read_pci_info(BadGpu),
+        ?assertNot(maps:is_key(upstream_ports, NonBrPci)),
+
+        %% 6. 32-bit VMD domain root ("pci10000:e0") stops cleanly at host root.
+        VmdBr = filename:join([TmpRoot, "vmd", "pci10000:e0", "10000:e0:01.0"]),
+        VmdGpu = filename:join(VmdBr, "10000:e1:00.0"),
+        ok = filelib:ensure_dir(filename:join(VmdGpu, "x")),
+        ok = file:write_file(filename:join(VmdBr, "class"), <<"0x060400\n">>),
+        ok = file:write_file(filename:join(VmdBr, "max_link_speed"), <<"32.0 GT/s PCIe\n">>),
+        ok = file:write_file(filename:join(VmdBr, "max_link_width"), <<"16\n">>),
+        {VmdPci, _} = silico_gpu_linux_pure:read_pci_info(VmdGpu),
+        ?assertEqual([#{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16}],
+                     maps:get(upstream_ports, VmdPci)),
+
+        %% 7. Hop limit: 32 hops accepted, 33 hops rejected.
+        {Dir32, Dir33} = build_bridge_chain(filename:join(TmpRoot, "chain"), 33),
+        {Pci32, _} = silico_gpu_linux_pure:read_pci_info(Dir32),
+        ?assertEqual(32, length(maps:get(upstream_ports, Pci32))),
+        {Pci33, _} = silico_gpu_linux_pure:read_pci_info(Dir33),
+        ?assertNot(maps:is_key(upstream_ports, Pci33)),
+
+        %% 8. Reject an upstream bridge whose immediate hop max link is below the GPU's negotiated link.
+        #{devices := [BogusDev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.0/0000:06:00.0">>,
+                name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{
+                    slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                    current_link_speed_raw => <<"16.0 GT/s PCIe">>, current_link_width => 16,
+                    max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16,
+                    upstream_ports => [#{max_link_speed_raw => <<"2.5 GT/s PCIe">>, max_link_width => 1}]
+                }
+            }]
+        }, nif),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, BogusDev))),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_width">>, maps:get(details, BogusDev))),
+
+        %% Reject an upstream chain containing an unparsable speed or invalid link width, omitting both keys.
+        #{devices := [BadHopDev]} = silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.0/0000:06:00.0">>,
+                name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>, state => ready,
+                pci => #{
+                    slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                    current_link_speed_raw => <<"2.5 GT/s PCIe">>, current_link_width => 16,
+                    max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16,
+                    upstream_ports => [
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+                        #{max_link_speed_raw => <<"Unknown">>, max_link_width => 3},
+                        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16}
+                    ]
+                }
+            }]
+        }, nif),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, BadHopDev))),
+        ?assertNot(maps:is_key(<<"pci.upstream_max_link_width">>, maps:get(details, BadHopDev)))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+rtx5090_regression_and_pci_formatting_test() ->
+    %% 1. Real 610.57.04 /proc/driver/nvidia/gpus/.../power format on discrete GeForce RTX 5090:
+    %%    "Tegra iGPU Rail-Gating: Disabled" MUST NOT classify as tegra_igpu.
+    Power5090 = <<
+        "Runtime D3 status:          Disabled by default\n"
+        "Tegra iGPU Rail-Gating:     Disabled\n"
+        "Video Memory:               Active\n"
+    >>,
+    ?assertEqual({<<"Disabled by default">>, false}, silico_gpu_linux_pure:parse_nvidia_power(Power5090)),
+    ?assertEqual({<<"Enabled (fine-grained)">>, true},
+                 silico_gpu_linux_pure:parse_nvidia_power(<<"Runtime D3 status: Enabled (fine-grained)\nTegra iGPU Rail-Gating: Enabled\n">>)),
+
+    %% Display-only virtio_gpu (features bit 0 and bit 4 = 0) excluded alongside RTX 5090 (0x030000);
+    %% virgl-capable virtio_gpu (bit 0 = 1) included as virtual GPU coexisting with discrete RTX 5090.
+    TmpVirt = filename:join(tmp_base_dir(), "silico_gpu_virtio_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    Virt2d = filename:join(TmpVirt, "virtio0"),
+    Virt3d = filename:join(TmpVirt, "virtio1"),
+    ok = filelib:ensure_dir(filename:join(Virt2d, "x")),
+    ok = filelib:ensure_dir(filename:join(Virt3d, "x")),
+    try
+        ok = file:write_file(filename:join(Virt2d, "features"), <<"0000000000000000\n">>),
+        ok = file:write_file(filename:join(Virt3d, "features"), <<"1000000000000000\n">>),
+        ?assertEqual(false, silico_gpu_linux_pure:should_include_drm(Virt2d, "virtio", <<"virtio_gpu">>, <<"virtio_gpu">>, "renderD128")),
+        ?assertEqual(true, silico_gpu_linux_pure:should_include_drm(Virt3d, "virtio", <<"virtio_gpu">>, <<"virtio_gpu">>, "renderD128")),
+        ?assertEqual(true, silico_gpu_linux_pure:should_include_drm("/sys/devices/pci0000:00/0000:00:02.4/0000:06:00.0", "pci", <<"nvidia">>, <<"nvidia">>, "renderD129"))
+    after
+        _ = file:del_dir_r(TmpVirt)
+    end,
+
+    CoexistSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:01.0/virtio0">>,
+                name => <<"renderD128">>, bus => virtual, driver => <<"virtio_gpu">>, state => ready
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.4/0000:06:00.0">>,
+                name => <<"nvidia0">>, vendor => <<"NVIDIA">>, family => <<"nvidia">>,
+                model => <<"NVIDIA GeForce RTX 5090">>, bus => pci, driver => <<"nvidia">>,
+                driver_version => <<"610.57.04">>, state => ready,
+                pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85, pci_class => 16#030000}
+            }
+        ]
+    }, nif),
+    #{devices := [CoexistVirt, Coexist5090]} = CoexistSnap,
+    ?assertEqual(virtual, maps:get(kind, CoexistVirt)),
+    ?assertEqual(<<"virtio-gpu">>, maps:get(family, CoexistVirt)),
+    ?assertEqual(discrete, maps:get(kind, Coexist5090)),
+    ?assertEqual([compute, graphics], maps:get(roles, Coexist5090)),
+
+    %% 2. RTX 5090 (0x030000, numa_node=-1 omitted) on Gen4 QEMU bridge (16000/32): idle vs loaded.
+    Make5090 = fun(CurSpeedRaw, CurWidth, MaxSpeedRaw, MaxWidth, Upstream) ->
+        Pci0 = #{
+            slot => <<"0000:06:00.0">>,
+            vendor_id => 16#10de,
+            device_id => 16#2b85,
+            subsystem_vendor_id => 16#196e,
+            subsystem_device_id => 16#1431,
+            revision => 16#a1,
+            pci_class => 16#030000,
+            current_link_speed_raw => CurSpeedRaw,
+            current_link_width => CurWidth,
+            max_link_speed_raw => MaxSpeedRaw,
+            max_link_width => MaxWidth
+        },
+        Pci = case Upstream of undefined -> Pci0; U -> Pci0#{upstream_ports => U} end,
+        silico_gpu:normalize_raw(#{
+            os => linux, arch => x86_64, kernel_release => <<"5.15.0-91-generic">>,
+            raw_devices => [#{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.4/0000:06:00.0">>,
+                name => <<"nvidia0">>,
+                vendor => <<"NVIDIA">>,
+                family => <<"nvidia">>,
+                model => <<"NVIDIA GeForce RTX 5090">>,
+                bus => pci,
+                driver => <<"nvidia">>,
+                driver_version => <<"610.57.04">>,
+                state => ready,
+                device_path => <<"/dev/nvidia0">>,
+                accessible => true,
+                numa_node => -1,
+                pci => Pci,
+                details => #{
+                    <<"linux.power_runtime_status">> => <<"active">>,
+                    <<"nvidia.open_kernel_module">> => true,
+                    <<"nvidia.dma_size">> => <<"52 bits">>
+                }
+            }]
+        }, nif)
+    end,
+
+    QemuGen4 = [#{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 32}],
+    %% Idle Gen1 on Gen4 bridge -> (max 16.0GT/s, card 32.0GT/s)
+    Idle5090Snap = Make5090(<<"2.5 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, QemuGen4),
+    #{devices := [Idle5090]} = Idle5090Snap,
+    ?assertEqual(discrete, maps:get(kind, Idle5090)),
+    ?assertEqual(dedicated, maps:get(memory_model, Idle5090)),
+    ?assertEqual([compute, graphics], maps:get(roles, Idle5090)),
+    ?assertNot(maps:is_key(numa_node, Idle5090)),
+    ?assertEqual(16000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, Idle5090))),
+    ?assertEqual(32, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, Idle5090))),
+    ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, Idle5090))),
+    ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_width">>, maps:get(details, Idle5090))),
+    {ok, Idle5090Txt} = silico_gpu:format_devices(Idle5090Snap),
+    ?assertNotEqual(nomatch, binary:match(Idle5090Txt, <<"pci=10de:2b85@2.5GT/s x16 (max 16.0GT/s, card 32.0GT/s)">>)),
+
+    %% Loaded Gen4 on Gen4 bridge -> (card 32.0GT/s)
+    Loaded5090Snap = Make5090(<<"16.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, QemuGen4),
+    {ok, Loaded5090Txt} = silico_gpu:format_devices(Loaded5090Snap),
+    ?assertNotEqual(nomatch, binary:match(Loaded5090Txt, <<"pci=10de:2b85@16.0GT/s x16 (card 32.0GT/s)">>)),
+
+    %% Full Gen5 x16 on Gen5 x16 bridge -> zero clutter (no parenthetical)
+    FullGen5Snap = Make5090(<<"32.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16,
+                            [#{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16}]),
+    {ok, FullGen5Txt} = silico_gpu:format_devices(FullGen5Snap),
+    ?assertNotEqual(nomatch, binary:match(FullGen5Txt, <<"pci=10de:2b85@32.0GT/s x16  state=ready">>)),
+
+    %% Idle Gen1 x16 on Gen5 x16 slot -> (max 32.0GT/s)
+    IdleGen5Snap = Make5090(<<"2.5 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16,
+                            [#{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16}]),
+    {ok, IdleGen5Txt} = silico_gpu:format_devices(IdleGen5Snap),
+    ?assertNotEqual(nomatch, binary:match(IdleGen5Txt, <<"pci=10de:2b85@2.5GT/s x16 (max 32.0GT/s)">>)),
+
+    %% Idle Gen1 x1 on Gen4 x16 slot -> (max 16.0GT/s x16)
+    IdleX1Snap = Make5090(<<"2.5 GT/s PCIe">>, 1, <<"16.0 GT/s PCIe">>, 16, undefined),
+    {ok, IdleX1Txt} = silico_gpu:format_devices(IdleX1Snap),
+    ?assertNotEqual(nomatch, binary:match(IdleX1Txt, <<"pci=10de:2b85@2.5GT/s x1 (max 16.0GT/s x16)">>)),
+
+    %% Loaded x16 card in electrically-x4 slot -> (card x16)
+    SlotX4 = [#{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 4}],
+    LoadedX4Snap = Make5090(<<"16.0 GT/s PCIe">>, 4, <<"16.0 GT/s PCIe">>, 16, SlotX4),
+    {ok, LoadedX4Txt} = silico_gpu:format_devices(LoadedX4Snap),
+    ?assertNotEqual(nomatch, binary:match(LoadedX4Txt, <<"pci=10de:2b85@16.0GT/s x4 (card x16)">>)),
+
+    %% Idle x16 card in electrically-x4 slot -> (max 16.0GT/s, card x16) (never hides x4 slot!)
+    IdleX4Snap = Make5090(<<"2.5 GT/s PCIe">>, 4, <<"16.0 GT/s PCIe">>, 16, SlotX4),
+    {ok, IdleX4Txt} = silico_gpu:format_devices(IdleX4Snap),
+    ?assertNotEqual(nomatch, binary:match(IdleX4Txt, <<"pci=10de:2b85@2.5GT/s x4 (max 16.0GT/s, card x16)">>)),
+
+    %% Idle Gen5 x16 card in Gen4 x8 slot -> (max 16.0GT/s, card 32.0GT/s x16)
+    SlotGen4X8 = [#{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 8}],
+    IdleGen4X8Snap = Make5090(<<"2.5 GT/s PCIe">>, 8, <<"32.0 GT/s PCIe">>, 16, SlotGen4X8),
+    {ok, IdleGen4X8Txt} = silico_gpu:format_devices(IdleGen4X8Snap),
+    ?assertNotEqual(nomatch, binary:match(IdleGen4X8Txt, <<"pci=10de:2b85@2.5GT/s x8 (max 16.0GT/s, card 32.0GT/s x16)">>)),
+
+    %% Asymmetric 3-hop switch (x16 downstream to GPU, x8 uplink to host): emits (path x8).
+    AsymSwitchX8 = [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8}
+    ],
+    AsymLoadedSnap = Make5090(<<"32.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, AsymSwitchX8),
+    {ok, AsymLoadedTxt} = silico_gpu:format_devices(AsymLoadedSnap),
+    ?assertNotEqual(nomatch, binary:match(AsymLoadedTxt, <<"pci=10de:2b85@32.0GT/s x16 (path x8)">>)),
+
+    %% Asymmetric speed 3-hop switch (Gen5 x16 down, Gen4 x16 up): emits (path 16.0GT/s).
+    AsymSwitchGen4 = [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16}
+    ],
+    AsymGen4Snap = Make5090(<<"32.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, AsymSwitchGen4),
+    {ok, AsymGen4Txt} = silico_gpu:format_devices(AsymGen4Snap),
+    ?assertNotEqual(nomatch, binary:match(AsymGen4Txt, <<"pci=10de:2b85@32.0GT/s x16 (path 16.0GT/s)">>)),
+
+    %% Idle Gen1 x16 on asymmetric Gen4 x8 uplink switch -> (max 32.0GT/s, path 16.0GT/s x8).
+    AsymSwitchGen4X8 = [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 8}
+    ],
+    AsymIdleSnap = Make5090(<<"2.5 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, AsymSwitchGen4X8),
+    {ok, AsymIdleTxt} = silico_gpu:format_devices(AsymIdleSnap),
+    ?assertNotEqual(nomatch, binary:match(AsymIdleTxt, <<"pci=10de:2b85@2.5GT/s x16 (max 32.0GT/s, path 16.0GT/s x8)">>)),
+
+    %% Crossing-switch 3-hop topologies: never synthesize false max from a higher-hop bottleneck,
+    %% and print both speed and width on path whenever the other dimension differs from cur/max.
+    Cross1 = Make5090(<<"32.0 GT/s PCIe">>, 4, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8}
+    ]),
+    {ok, Cross1Txt} = silico_gpu:format_devices(Cross1),
+    ?assertNotEqual(nomatch, binary:match(Cross1Txt, <<"pci=10de:2b85@32.0GT/s x4 (path 8.0GT/s x8, card x16)">>)),
+
+    %% Idle variant of Cross1 (cur 2.5 x4, card 32 x16, hops [32x4, 8x8, 8x8]):
+    %% direct-link ceiling is 32 x4 (NOT x8!), path is 8.0 x8, card is x16.
+    Cross1Idle = Make5090(<<"2.5 GT/s PCIe">>, 4, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8}
+    ]),
+    #{devices := [Cross1IdleDev]} = Cross1Idle,
+    ?assertEqual(8000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, Cross1IdleDev))),
+    ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, Cross1IdleDev))),
+    ?assertEqual(32000, maps:get(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, Cross1IdleDev))),
+    ?assertEqual(4, maps:get(<<"pci.direct_partner_max_link_width">>, maps:get(details, Cross1IdleDev))),
+    {ok, Cross1IdleTxt} = silico_gpu:format_devices(Cross1Idle),
+    ?assertNotEqual(nomatch, binary:match(Cross1IdleTxt, <<"pci=10de:2b85@2.5GT/s x4 (max 32.0GT/s, path 8.0GT/s x8, card x16)">>)),
+
+    %% Higher-hop limiting link >= cur in both dims must NEVER bleed into max:
+    %% 1) cur 8x4, card 8x16, hops [32x4, 32x16, 8x8] -> uplink 8x8 exceeds direct ceiling 8x4 -> (card x16).
+    NonPath1 = Make5090(<<"8.0 GT/s PCIe">>, 4, <<"8.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 8}
+    ]),
+    {ok, NonPath1Txt} = silico_gpu:format_devices(NonPath1),
+    ?assertNotEqual(nomatch, binary:match(NonPath1Txt, <<"pci=10de:2b85@8.0GT/s x4 (card x16)">>)),
+
+    %% 2) cur 2.5x8, card 16x16, hops [32x8, 32x16, 8x16] -> direct ceiling 16x8 matches uplink 8x16 BW -> (max 16.0GT/s, card x16).
+    NonPath2 = Make5090(<<"2.5 GT/s PCIe">>, 8, <<"16.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 16}
+    ]),
+    {ok, NonPath2Txt} = silico_gpu:format_devices(NonPath2),
+    ?assertNotEqual(nomatch, binary:match(NonPath2Txt, <<"pci=10de:2b85@2.5GT/s x8 (max 16.0GT/s, card x16)">>)),
+
+    %% 3) cur 2.5x4, card 16x16, hops [2.5x16, 8x4, 8x4] -> direct ceiling 2.5x16 > uplink 8x4 BW -> (max x16, path 8.0GT/s x4, card 16.0GT/s).
+    NonPath3 = Make5090(<<"2.5 GT/s PCIe">>, 4, <<"16.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"2.5 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 4}
+    ]),
+    {ok, NonPath3Txt} = silico_gpu:format_devices(NonPath3),
+    ?assertNotEqual(nomatch, binary:match(NonPath3Txt, <<"pci=10de:2b85@2.5GT/s x4 (max x16, path 8.0GT/s x4, card 16.0GT/s)">>)),
+
+    Cross2 = Make5090(<<"8.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 4}
+    ]),
+    {ok, Cross2Txt} = silico_gpu:format_devices(Cross2),
+    ?assertNotEqual(nomatch, binary:match(Cross2Txt, <<"pci=10de:2b85@8.0GT/s x16 (path 16.0GT/s x4, card 32.0GT/s)">>)),
+
+    Cross3 = Make5090(<<"32.0 GT/s PCIe">>, 8, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"8.0 GT/s PCIe">>, max_link_width => 16}
+    ]),
+    {ok, Cross3Txt} = silico_gpu:format_devices(Cross3),
+    ?assertNotEqual(nomatch, binary:match(Cross3Txt, <<"pci=10de:2b85@32.0GT/s x8 (path 8.0GT/s x16, card x16)">>)),
+
+    Cross4 = Make5090(<<"16.0 GT/s PCIe">>, 16, <<"16.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 4}
+    ]),
+    {ok, Cross4Txt} = silico_gpu:format_devices(Cross4),
+    ?assertNotEqual(nomatch, binary:match(Cross4Txt, <<"pci=10de:2b85@16.0GT/s x16 (path 32.0GT/s x4)">>)),
+
+    Cross5 = Make5090(<<"32.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"64.0 GT/s PCIe">>, max_link_width => 4},
+        #{max_link_speed_raw => <<"64.0 GT/s PCIe">>, max_link_width => 4}
+    ]),
+    {ok, Cross5Txt} = silico_gpu:format_devices(Cross5),
+    ?assertNotEqual(nomatch, binary:match(Cross5Txt, <<"pci=10de:2b85@32.0GT/s x16 (path 64.0GT/s x4)">>)),
+
+    %% 5-hop cascaded switch topology (DS1 32x16, US1/DS2 32x16+16x16=16x16, US2/Root 32x8+16x16=16x8).
+    FiveHopSnap = Make5090(<<"2.5 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16}
+    ]),
+    #{devices := [FiveHopDev]} = FiveHopSnap,
+    ?assertEqual(16000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, FiveHopDev))),
+    ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, FiveHopDev))),
+    ?assertEqual(32000, maps:get(<<"pci.direct_partner_max_link_speed_mts">>, maps:get(details, FiveHopDev))),
+    ?assertEqual(16, maps:get(<<"pci.direct_partner_max_link_width">>, maps:get(details, FiveHopDev))),
+    {ok, FiveHopTxt} = silico_gpu:format_devices(FiveHopSnap),
+    ?assertNotEqual(nomatch, binary:match(FiveHopTxt, <<"pci=10de:2b85@2.5GT/s x16 (max 32.0GT/s, path 16.0GT/s x8)">>)),
+
+    %% Physical-link pairing across 3-hop switch topologies:
+    %% 1) Overestimation prevention: DS 32x16, US 32x8, Root 16x16 -> uplink pairs to 16x8 (NOT 32x8).
+    PairOverSnap = Make5090(<<"32.0 GT/s PCIe">>, 16, <<"32.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16}
+    ]),
+    #{devices := [PairOverDev]} = PairOverSnap,
+    ?assertEqual(16000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, PairOverDev))),
+    ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, PairOverDev))),
+    {ok, PairOverTxt} = silico_gpu:format_devices(PairOverSnap),
+    ?assertNotEqual(nomatch, binary:match(PairOverTxt, <<"pci=10de:2b85@32.0GT/s x16 (path 16.0GT/s x8)">>)),
+
+    %% 2) Overestimation prevention (same-speed DS/US + faster narrower root):
+    %%    DS 16x16, US 16x16, Root 32x8 -> uplink pairs to 16x8 (NOT 16x16).
+    PairUplinkSnap = Make5090(<<"16.0 GT/s PCIe">>, 16, <<"16.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"16.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8}
+    ]),
+    #{devices := [PairUplinkDev]} = PairUplinkSnap,
+    ?assertEqual(16000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, PairUplinkDev))),
+    ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, PairUplinkDev))),
+    {ok, PairUplinkTxt} = silico_gpu:format_devices(PairUplinkSnap),
+    ?assertNotEqual(nomatch, binary:match(PairUplinkTxt, <<"pci=10de:2b85@16.0GT/s x16 (path x8)">>)),
+
+    %% 3) Underestimation prevention: GPU 8x16, DS 32x16, US 32x8, Root 32x8 ->
+    %%    upstream link is 32x8 (NOT 8x8) and prints full (path 32.0GT/s x8).
+    PairUnderSnap = Make5090(<<"8.0 GT/s PCIe">>, 16, <<"8.0 GT/s PCIe">>, 16, [
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+        #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8}
+    ]),
+    #{devices := [PairUnderDev]} = PairUnderSnap,
+    ?assertEqual(32000, maps:get(<<"pci.upstream_max_link_speed_mts">>, maps:get(details, PairUnderDev))),
+    ?assertEqual(8, maps:get(<<"pci.upstream_max_link_width">>, maps:get(details, PairUnderDev))),
+    {ok, PairUnderTxt} = silico_gpu:format_devices(PairUnderSnap),
+    ?assertNotEqual(nomatch, binary:match(PairUnderTxt, <<"pci=10de:2b85@8.0GT/s x16 (path 32.0GT/s x8)">>)),
+
+    %% Card max below current without upstream must NOT emit a false (path ...) clause.
+    CardBelowCurSnap = Make5090(<<"16.0 GT/s PCIe">>, 16, <<"8.0 GT/s PCIe">>, 16, undefined),
+    {ok, CardBelowCurTxt} = silico_gpu:format_devices(CardBelowCurSnap),
+    ?assertNotEqual(nomatch, binary:match(CardBelowCurTxt, <<"pci=10de:2b85@16.0GT/s x16  state=ready">>)),
+
+    %% Missing card max with narrower upstream still emits (path ...) cleanly.
+    MissingCardMaxSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:00.0">>,
+            name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>, state => ready,
+            pci => #{
+                slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                current_link_speed_raw => <<"32.0 GT/s PCIe">>, current_link_width => 16,
+                upstream_ports => [
+                    #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16},
+                    #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8},
+                    #{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 8}
+                ]
+            }
+        }]
+    }, nif),
+    {ok, MissingCardMaxTxt} = silico_gpu:format_devices(MissingCardMaxSnap),
+    ?assertNotEqual(nomatch, binary:match(MissingCardMaxTxt, <<"pci=10de:2b85@32.0GT/s x16 (path x8)">>)),
+
+    %% Missing card max with faster direct partner must NOT fabricate a (max ...) claim.
+    MissingCardMaxIdleSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:00:01.0/0000:02:00.0">>,
+            name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>, state => ready,
+            pci => #{
+                slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                current_link_speed_raw => <<"8.0 GT/s PCIe">>, current_link_width => 16,
+                upstream_ports => [#{max_link_speed_raw => <<"32.0 GT/s PCIe">>, max_link_width => 16}]
+            }
+        }]
+    }, nif),
+    {ok, MissingCardMaxIdleTxt} = silico_gpu:format_devices(MissingCardMaxIdleSnap),
+    ?assertNotEqual(nomatch, binary:match(MissingCardMaxIdleTxt, <<"pci=10de:2b85@8.0GT/s x16  state=ready">>)),
+
+    %% Exhaustive invariant checks across all 5,005 valid 1-hop and 5,040 valid 3-hop combinations
+    %% (plus Gen6 242/256 encoding combinations): zero impossible max/path/card claims.
+    verify_exhaustive_1hop_pci_formatting(),
+    verify_exhaustive_3hop_pci_formatting([2500, 8000, 16000, 32000], [4, 8, 16]),
+    verify_exhaustive_3hop_pci_formatting([2500, 8000, 32000, 64000], [4, 8, 16]).
+
+build_bridge_chain(Root, Count) ->
+    HostBus = filename:join(Root, "pci0000:00"),
+    {_, Dir32, Dir33} = lists:foldl(
+        fun(Idx, {Parent, Acc32, Acc33}) ->
+            Bdf = lists:flatten(io_lib:format("0000:~2.16.0b:00.0", [Idx])),
+            BrDir = filename:join(Parent, Bdf),
+            ok = filelib:ensure_dir(filename:join(BrDir, "x")),
+            ok = file:write_file(filename:join(BrDir, "class"), <<"0x060400\n">>),
+            ok = file:write_file(filename:join(BrDir, "max_link_speed"), <<"16.0 GT/s PCIe\n">>),
+            ok = file:write_file(filename:join(BrDir, "max_link_width"), <<"16\n">>),
+            NewAcc32 =
+                case Idx of
+                    32 ->
+                        Gpu32 = filename:join(BrDir, "0000:fe:00.0"),
+                        ok = filelib:ensure_dir(filename:join(Gpu32, "x")),
+                        Gpu32;
+                    _ ->
+                        Acc32
+                end,
+            NewAcc33 =
+                case Idx of
+                    33 ->
+                        Gpu33 = filename:join(BrDir, "0000:ff:00.0"),
+                        ok = filelib:ensure_dir(filename:join(Gpu33, "x")),
+                        Gpu33;
+                    _ ->
+                        Acc33
+                end,
+            {BrDir, NewAcc32, NewAcc33}
+        end,
+        {HostBus, undefined, undefined},
+        lists:seq(1, Count)
+    ),
+    {Dir32, Dir33}.
+
+assert_pci_live_key_presence(#{pci := Pci1}, #{pci := Pci2}) when is_map(Pci1), is_map(Pci2) ->
+    ?assertEqual(maps:is_key(current_link_speed_mts, Pci1), maps:is_key(current_link_speed_mts, Pci2)),
+    ?assertEqual(maps:is_key(current_link_width, Pci1), maps:is_key(current_link_width, Pci2));
+assert_pci_live_key_presence(D1, D2) ->
+    ?assertEqual(maps:is_key(pci, D1), maps:is_key(pci, D2)).
+
+strip_live_device_fields(Dev) ->
+    D1 = maps:remove(cur_freq_khz, Dev),
+    case maps:find(pci, D1) of
+        {ok, Pci} when is_map(Pci) ->
+            D1#{pci => maps:without([current_link_speed_mts, current_link_width], Pci)};
+        _ ->
+            D1
+    end.
+
 to_hex(Bin) ->
     [io_lib:format("~2.16.0b", [B]) || <<B:8>> <= Bin].
 
@@ -1175,3 +2061,220 @@ tmp_base_dir() ->
         "" -> "/tmp";
         D -> D
     end.
+
+verify_exhaustive_1hop_pci_formatting() ->
+    Speeds = [2500, 5000, 8000, 16000, 32000, 64000],
+    Widths = [1, 2, 4, 8, 16],
+    Count = lists:foldl(
+        fun(CurS, Acc1) ->
+            lists:foldl(
+                fun(DevS, Acc2) ->
+                    lists:foldl(
+                        fun(H1S, Acc3) ->
+                            lists:foldl(
+                                fun(CurW, Acc4) ->
+                                    lists:foldl(
+                                        fun(DevW, Acc5) ->
+                                            lists:foldl(
+                                                fun(H1W, Acc6) ->
+                                                    check_pci_format_invariants(
+                                                        CurS, CurW, DevS, DevW, H1S, H1W, undefined, undefined
+                                                    ),
+                                                    Acc6 + 1
+                                                end,
+                                                Acc5,
+                                                [W || W <- Widths, W >= CurW]
+                                            )
+                                        end,
+                                        Acc4,
+                                        [W || W <- Widths, W >= CurW]
+                                    )
+                                end,
+                                Acc3,
+                                Widths
+                            )
+                        end,
+                        Acc2,
+                        [S || S <- Speeds, S >= CurS]
+                    )
+                end,
+                Acc1,
+                [S || S <- Speeds, S >= CurS]
+            )
+        end,
+        0,
+        Speeds
+    ),
+    ?assertEqual(5005, Count).
+
+verify_exhaustive_3hop_pci_formatting(Speeds, Widths) ->
+    Count = lists:foldl(
+        fun(CurS, Acc1) ->
+            lists:foldl(
+                fun(DevS, Acc2) ->
+                    lists:foldl(
+                        fun(H1S, Acc3) ->
+                            lists:foldl(
+                                fun(UpS, Acc4) ->
+                                    lists:foldl(
+                                        fun(CurW, Acc5) ->
+                                            lists:foldl(
+                                                fun(DevW, Acc6) ->
+                                                    lists:foldl(
+                                                        fun(H1W, Acc7) ->
+                                                            lists:foldl(
+                                                                fun(UpW, Acc8) ->
+                                                                    check_pci_format_invariants(
+                                                                        CurS, CurW, DevS, DevW, H1S, H1W, UpS, UpW
+                                                                    ),
+                                                                    Acc8 + 1
+                                                                end,
+                                                                Acc7,
+                                                                Widths
+                                                            )
+                                                        end,
+                                                        Acc6,
+                                                        [W || W <- Widths, W >= CurW]
+                                                    )
+                                                end,
+                                                Acc5,
+                                                [W || W <- Widths, W >= CurW]
+                                            )
+                                        end,
+                                        Acc4,
+                                        Widths
+                                    )
+                                end,
+                                Acc3,
+                                Speeds
+                            )
+                        end,
+                        Acc2,
+                        [S || S <- Speeds, S >= CurS]
+                    )
+                end,
+                Acc1,
+                [S || S <- Speeds, S >= CurS]
+            )
+        end,
+        0,
+        Speeds
+    ),
+    ?assertEqual(5040, Count).
+
+check_pci_format_invariants(CurS, CurW, DevS, DevW, H1S, H1W, UpS, UpW) ->
+    UpstreamPorts =
+        case UpS of
+            undefined ->
+                [#{max_link_speed_mts => H1S, max_link_width => H1W}];
+            _ ->
+                [
+                    #{max_link_speed_mts => H1S, max_link_width => H1W},
+                    #{max_link_speed_mts => UpS, max_link_width => UpW},
+                    #{max_link_speed_mts => UpS, max_link_width => UpW}
+                ]
+        end,
+    Snap = silico_gpu_normalize:normalize(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"nvidia0">>,
+            bus => pci, driver => <<"nvidia">>, state => ready,
+            pci => #{
+                slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85,
+                current_link_speed_mts => CurS, current_link_width => CurW,
+                max_link_speed_mts => DevS, max_link_width => DevW,
+                upstream_ports => UpstreamPorts
+            }
+        }]
+    }, nif),
+    #{devices := [Dev]} = Snap,
+    Details = maps:get(details, Dev),
+    EffS = min(DevS, H1S),
+    EffW = min(DevW, H1W),
+    HigherLimiting = UpS =/= undefined andalso test_bw_less({UpS, UpW}, {H1S, H1W}),
+    case HigherLimiting of
+        true ->
+            ?assertEqual(UpS, maps:get(<<"pci.upstream_max_link_speed_mts">>, Details)),
+            ?assertEqual(UpW, maps:get(<<"pci.upstream_max_link_width">>, Details)),
+            ?assertEqual(H1S, maps:get(<<"pci.direct_partner_max_link_speed_mts">>, Details)),
+            ?assertEqual(H1W, maps:get(<<"pci.direct_partner_max_link_width">>, Details));
+        false ->
+            ?assertEqual(H1S, maps:get(<<"pci.upstream_max_link_speed_mts">>, Details)),
+            ?assertEqual(H1W, maps:get(<<"pci.upstream_max_link_width">>, Details)),
+            ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_speed_mts">>, Details)),
+            ?assertNot(maps:is_key(<<"pci.direct_partner_max_link_width">>, Details))
+    end,
+    Txt = silico_gpu_normalize:format_devices(Snap),
+    Clauses = parse_pci_paren_clauses(Txt),
+    ExpMaxS = case EffS > CurS of true -> EffS; false -> undefined end,
+    ExpMaxW = case EffW > CurW of true -> EffW; false -> undefined end,
+    ?assertEqual({ExpMaxS, ExpMaxW}, maps:get(max, Clauses, {undefined, undefined})),
+    ExpCardS = case DevS > EffS of true -> DevS; false -> undefined end,
+    ExpCardW = case DevW > EffW of true -> DevW; false -> undefined end,
+    ?assertEqual({ExpCardS, ExpCardW}, maps:get(card, Clauses, {undefined, undefined})),
+    ExpShowPath =
+        HigherLimiting andalso
+        ((UpS < CurS orelse UpW < CurW) orelse test_bw_less({UpS, UpW}, {EffS, EffW})),
+    case ExpShowPath of
+        false ->
+            ?assertNot(maps:is_key(path, Clauses));
+        true ->
+            {PathS, PathW} = maps:get(path, Clauses),
+            case PathS of
+                undefined ->
+                    ?assertEqual(CurS, UpS),
+                    ?assertEqual(undefined, ExpMaxS);
+                _ ->
+                    ?assertEqual(UpS, PathS)
+            end,
+            case PathW of
+                undefined ->
+                    ?assertEqual(CurW, UpW),
+                    ?assertEqual(undefined, ExpMaxW);
+                _ ->
+                    ?assertEqual(UpW, PathW)
+            end
+    end.
+
+test_bw_less({SA, WA}, {SB, WB}) ->
+    {NA, DA} = test_pcie_eff(SA),
+    {NB, DB} = test_pcie_eff(SB),
+    SA * WA * NA * DB < SB * WB * NB * DA.
+
+test_pcie_eff(S) when S =< 5000 -> {8, 10};
+test_pcie_eff(S) when S =< 32000 -> {128, 130};
+test_pcie_eff(_) -> {242, 256}.
+
+parse_pci_paren_clauses(Txt) ->
+    Str = binary_to_list(Txt),
+    case string:find(Str, "pci=10de:2b85@") of
+        nomatch ->
+            error({missing_pci_str, Txt});
+        Rest ->
+            [PciSeg | _] = string:split(Rest, "  "),
+            case string:split(PciSeg, " (") of
+                [_] ->
+                    #{};
+                [_, ParenWithClose] ->
+                    Paren = string:trim(ParenWithClose, trailing, ")"),
+                    Parts = [string:trim(P) || P <- string:split(Paren, ",", all)],
+                    lists:foldl(
+                        fun(Part, Acc) ->
+                            [Tag | Tokens] = string:tokens(Part, " "),
+                            Key = list_to_existing_atom(Tag),
+                            Acc#{Key => parse_clause_dims(Tokens, undefined, undefined)}
+                        end,
+                        #{},
+                        Parts
+                    )
+            end
+    end.
+
+parse_clause_dims([], S, W) ->
+    {S, W};
+parse_clause_dims([[$x | WStr] | Rest], S, undefined) ->
+    parse_clause_dims(Rest, S, list_to_integer(WStr));
+parse_clause_dims([STok | Rest], undefined, W) ->
+    Mts = silico_gpu_normalize:parse_pci_link_speed_mts(list_to_binary(string:replace(STok, "GT/s", " GT/s"))),
+    true = is_integer(Mts),
+    parse_clause_dims(Rest, Mts, W).

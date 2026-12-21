@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #endif
+
 
 /* ---------------- Term Helpers ---------------- */
 
@@ -880,8 +882,8 @@ static int parse_kfd_kv_u64_line(const char *line, char *key_out, size_t key_cap
 
 static int read_link_basename(const char *link_path, char *buf, size_t cap) {
     char tmp[PATH_MAX];
-    ssize_t n = readlink(link_path, tmp, sizeof(tmp) - 1);
-    if (n <= 0) return 0;
+    ssize_t n = readlink(link_path, tmp, sizeof(tmp));
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return 0;
     tmp[n] = '\0';
     const char *base = strrchr(tmp, '/');
     base = base ? (base + 1) : tmp;
@@ -1023,7 +1025,8 @@ static void attach_device_node_access(
     }
 }
 
-static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
+static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, int rt_safe, ERL_NIF_TERM *dev) {
+    if (!rt_safe) return;
     char df_root[PATH_MAX];
     if (!join_path(df_root, sizeof(df_root), dev_dir, "/devfreq")) return;
     DIR *d = opendir(df_root);
@@ -1097,7 +1100,217 @@ static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM 
     }
 }
 
-static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *dev) {
+static int is_valid_pci_link_width(uint64_t w) {
+    return w == 1 || w == 2 || w == 4 || w == 8 || w == 12 || w == 16 || w == 32;
+}
+
+static int is_ascii_hex_span(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Matches PCI BDF hex{4,8} ":" hex{2} ":" [01]hex "." [0-7] (device 0x00..0x1f). */
+static int is_pci_bdf_name(const char *name) {
+    if (!name) return 0;
+    const char *c1 = strchr(name, ':');
+    if (!c1) return 0;
+    size_t dom_len = (size_t)(c1 - name);
+    if (dom_len < 4 || dom_len > 8 || !is_ascii_hex_span(name, dom_len)) return 0;
+    const char *bus = c1 + 1;
+    if (strlen(bus) != 7) return 0;
+    if (!is_ascii_hex_span(bus, 2)) return 0;
+    if (bus[2] != ':') return 0;
+    if (bus[3] != '0' && bus[3] != '1') return 0;
+    if (!is_ascii_hex_span(bus + 4, 1)) return 0;
+    if (bus[5] != '.') return 0;
+    if (bus[6] < '0' || bus[6] > '7') return 0;
+    return 1;
+}
+
+/* Matches PCI host bus root "pci" hex{4,8} ":" hex{2}. */
+static int is_pci_host_bus_root_name(const char *name) {
+    if (!name || strncmp(name, "pci", 3) != 0) return 0;
+    const char *p = name + 3;
+    const char *colon = strchr(p, ':');
+    if (!colon) return 0;
+    size_t dom_len = (size_t)(colon - p);
+    if (dom_len < 4 || dom_len > 8 || !is_ascii_hex_span(p, dom_len)) return 0;
+    const char *bus = colon + 1;
+    if (strlen(bus) != 2 || !is_ascii_hex_span(bus, 2)) return 0;
+    return 1;
+}
+
+typedef enum {
+    RT_STATUS_ABSENT = 0,
+    RT_STATUS_ACTIVE = 1,
+    RT_STATUS_NON_ACTIVE = 2,
+    RT_STATUS_UNREADABLE = 3
+} RuntimeStatusKind;
+
+static int is_ascii_line_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int is_known_non_active_runtime_status(const char *s) {
+    return strcmp(s, "suspended") == 0 ||
+           strcmp(s, "suspending") == 0 ||
+           strcmp(s, "resuming") == 0 ||
+           strcmp(s, "error") == 0 ||
+           strcmp(s, "unsupported") == 0;
+}
+
+/* Distinguishes genuine absence (ENOENT on a resolved device directory) from
+ * ENOTDIR, read errors, empty/malformed/non-UTF-8/unknown values, embedded NULs,
+ * truncation (> 63 bytes), and non-"active" kernel pm_runtime_status states.
+ * Only known ASCII Linux pm_runtime_status strings are emitted verbatim; all
+ * other/unrecognized values map to RT_STATUS_UNREADABLE ("unreadable"). */
+static RuntimeStatusKind read_runtime_status(const char *dir, char *val_out, size_t val_cap) {
+    if (val_out && val_cap > 0) val_out[0] = '\0';
+    char path[PATH_MAX];
+    if (!dir || !join_path(path, sizeof(path), dir, "/power/runtime_status")) {
+        return RT_STATUS_UNREADABLE;
+    }
+    errno = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno == ENOENT) return RT_STATUS_ABSENT;
+        return RT_STATUS_UNREADABLE;
+    }
+    char buf[64];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int io_err = ferror(f);
+    int truncated = 0;
+    if (!io_err && n == sizeof(buf) - 1) {
+        int extra = fgetc(f);
+        if (ferror(f)) {
+            io_err = 1;
+        } else if (extra != EOF) {
+            truncated = 1;
+        }
+    }
+    fclose(f);
+    if (io_err || truncated || n == 0 || memchr(buf, '\0', n) != NULL) {
+        return RT_STATUS_UNREADABLE;
+    }
+    buf[n] = '\0';
+    while (n > 0 && is_ascii_line_ws((unsigned char)buf[n - 1])) {
+        buf[--n] = '\0';
+    }
+    size_t start = 0;
+    while (start < n && is_ascii_line_ws((unsigned char)buf[start])) {
+        start++;
+    }
+    if (start > 0) {
+        n -= start;
+        memmove(buf, buf + start, n + 1);
+    }
+    if (n == 0) {
+        return RT_STATUS_UNREADABLE;
+    }
+    if (strcmp(buf, "active") == 0) {
+        if (val_out && val_cap > 0 && !copy_str_bounded(val_out, val_cap, buf)) {
+            return RT_STATUS_UNREADABLE;
+        }
+        return RT_STATUS_ACTIVE;
+    }
+    if (is_known_non_active_runtime_status(buf)) {
+        if (val_out && val_cap > 0 && !copy_str_bounded(val_out, val_cap, buf)) {
+            return RT_STATUS_UNREADABLE;
+        }
+        return RT_STATUS_NON_ACTIVE;
+    }
+    return RT_STATUS_UNREADABLE;
+}
+
+static int runtime_status_allows_wake_reads(RuntimeStatusKind kind) {
+    return kind == RT_STATUS_ABSENT || kind == RT_STATUS_ACTIVE;
+}
+
+static void attach_runtime_status_detail(
+    ErlNifEnv *env,
+    RuntimeStatusKind kind,
+    const char *val,
+    ERL_NIF_TERM *details
+) {
+    if ((kind == RT_STATUS_ACTIVE || kind == RT_STATUS_NON_ACTIVE) && val && val[0] != '\0') {
+        map_put_bin_key(env, details, "linux.power_runtime_status", make_bin(env, val));
+    } else if (kind == RT_STATUS_UNREADABLE) {
+        map_put_bin_key(env, details, "linux.power_runtime_status", make_bin(env, "unreadable"));
+    }
+}
+
+static int is_pci_removable(const char *dir) {
+    char path[PATH_MAX];
+    char sbuf[64];
+    if (!join_path(path, sizeof(path), dir, "/removable")) return 0;
+    if (!read_file_str_ex(path, sbuf, sizeof(sbuf), 1)) return 0;
+    return strcmp(sbuf, "removable") == 0;
+}
+
+static void attach_pci_upstream_ports(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *pci) {
+    if (is_pci_removable(pci_dir)) return;
+
+    char cur[PATH_MAX];
+    if (!copy_str_bounded(cur, sizeof(cur), pci_dir)) return;
+    size_t len = strlen(cur);
+    while (len > 1 && cur[len - 1] == '/') {
+        cur[--len] = '\0';
+    }
+
+    ERL_NIF_TERM hops[32];
+    unsigned int nhops = 0;
+
+    for (;;) {
+        char *slash = strrchr(cur, '/');
+        if (!slash || slash == cur) return;
+        *slash = '\0';
+
+        const char *base = strrchr(cur, '/');
+        base = base ? (base + 1) : cur;
+        if (base[0] == '\0') return;
+
+        if (is_pci_host_bus_root_name(base)) {
+            if (nhops > 0) {
+                map_put(env, pci, "upstream_ports", enif_make_list_from_array(env, hops, nhops));
+            }
+            return;
+        }
+
+        if (nhops >= 32) return;
+        if (!is_pci_bdf_name(base)) return;
+        if (is_pci_removable(cur)) return;
+
+        char path[PATH_MAX];
+        uint64_t cls = 0;
+        if (!join_path(path, sizeof(path), cur, "/class") ||
+            !read_file_u64_base(path, 16, &cls)) {
+            return;
+        }
+        if (((cls & 0xffffffULL) >> 8) != 0x0604ULL) return;
+        if (!runtime_status_allows_wake_reads(read_runtime_status(cur, NULL, 0))) return;
+
+        ERL_NIF_TERM hop = enif_make_new_map(env);
+        char sbuf[128];
+        uint64_t w = 0;
+        if (join_path(path, sizeof(path), cur, "/max_link_speed") &&
+            read_file_str_ex(path, sbuf, sizeof(sbuf), 1)) {
+            map_put(env, &hop, "max_link_speed_raw", make_bin(env, sbuf));
+        }
+        if (join_path(path, sizeof(path), cur, "/max_link_width") &&
+            read_file_u64_base(path, 10, &w) &&
+            is_valid_pci_link_width(w)) {
+            map_put(env, &hop, "max_link_width", enif_make_uint64(env, w));
+        }
+        hops[nhops++] = hop;
+    }
+}
+
+static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, int link_reads_safe, ERL_NIF_TERM *dev) {
     ERL_NIF_TERM pci = enif_make_new_map(env);
     char path[PATH_MAX];
     char sbuf[128];
@@ -1128,19 +1341,25 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
     if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
 
-    if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
-        map_put(env, &pci, "current_link_speed_raw", make_bin(env, sbuf));
+    if (link_reads_safe) {
+        if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") &&
+            read_file_str_ex(path, sbuf, sizeof(sbuf), 1))
+            map_put(env, &pci, "current_link_speed_raw", make_bin(env, sbuf));
 
-    if (join_path(path, sizeof(path), pci_dir, "/current_link_width") &&
-        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
-        map_put(env, &pci, "current_link_width", enif_make_uint64(env, uv));
+        if (join_path(path, sizeof(path), pci_dir, "/current_link_width") &&
+            read_file_u64_base(path, 10, &uv) && is_valid_pci_link_width(uv))
+            map_put(env, &pci, "current_link_width", enif_make_uint64(env, uv));
 
-    if (join_path(path, sizeof(path), pci_dir, "/max_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
-        map_put(env, &pci, "max_link_speed_raw", make_bin(env, sbuf));
+        if (join_path(path, sizeof(path), pci_dir, "/max_link_speed") &&
+            read_file_str_ex(path, sbuf, sizeof(sbuf), 1))
+            map_put(env, &pci, "max_link_speed_raw", make_bin(env, sbuf));
 
-    if (join_path(path, sizeof(path), pci_dir, "/max_link_width") &&
-        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
-        map_put(env, &pci, "max_link_width", enif_make_uint64(env, uv));
+        if (join_path(path, sizeof(path), pci_dir, "/max_link_width") &&
+            read_file_u64_base(path, 10, &uv) && is_valid_pci_link_width(uv))
+            map_put(env, &pci, "max_link_width", enif_make_uint64(env, uv));
+
+        attach_pci_upstream_ports(env, pci_dir, &pci);
+    }
 
     map_put(env, dev, "pci", pci);
 }
@@ -1715,12 +1934,18 @@ static void probe_linux_drm(
             attach_device_node_access(env, dev_node, &dev, warnings_list);
         }
 
+        char path[PATH_MAX], sbuf[256], rt_buf[64];
+        RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+        attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+        int rt_safe = runtime_status_allows_wake_reads(rt_kind);
+        int is_suspended = !rt_safe;
+
         int is_pci = 0;
         const char *bus_atom = "unknown";
         if (strcmp(sub_name, "pci") == 0) {
             is_pci = 1;
             bus_atom = "pci";
-            attach_pci_info(env, phys_dir, &dev);
+            attach_pci_info(env, phys_dir, rt_safe, &dev);
         } else if (strcmp(sub_name, "platform") == 0) {
             bus_atom = "soc";
         }
@@ -1737,13 +1962,6 @@ static void probe_linux_drm(
         }
         read_iommu_group_into_list(env, phys_dir, &iommu);
 
-        char path[PATH_MAX], sbuf[256];
-        int is_suspended = 0;
-        if (join_path(path, sizeof(path), phys_dir, "/power/runtime_status") &&
-            read_file_str(path, sbuf, sizeof(sbuf))) {
-            map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, sbuf));
-            if (strcmp(sbuf, "suspended") == 0) is_suspended = 1;
-        }
         if (compat[0] != '\0') {
             map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat));
         }
@@ -1763,7 +1981,7 @@ static void probe_linux_drm(
         } else if (strcmp(drv, "xe") == 0) {
             enrich_linux_xe(env, phys_dir, is_suspended, &dev, &details);
         } else {
-            read_devfreq_info(env, phys_dir, &dev);
+            read_devfreq_info(env, phys_dir, rt_safe, &dev);
             if (is_pci && (strcmp(drv, "nvidia") == 0 || strcmp(drv, "nouveau") == 0 ||
                            strcmp(drv, "NovaCore") == 0 || strcmp(drv, "nova-core") == 0) &&
                 has_nonempty_devfreq_dir(phys_dir)) {
@@ -1887,13 +2105,13 @@ static void probe_linux_kfd(
             snprintf(rdir, sizeof(rdir), "/sys/class/drm/renderD%llu/device", (unsigned long long)render_minor);
             (void)resolve_sysfs_realpath_buf(rdir, phys_id, sizeof(phys_id));
         }
-        if (phys_id[0] == '\0' && loc_id > 0) {
+        if (phys_id[0] == '\0' && loc_id > 0 && domain <= 0xffffffffULL) {
             char pdir[128];
             unsigned int bus = (unsigned int)((loc_id >> 8) & 0xffu);
             unsigned int devno = (unsigned int)((loc_id >> 3) & 0x1fu);
             unsigned int fn = (unsigned int)(loc_id & 0x7u);
             snprintf(pdir, sizeof(pdir), "/sys/bus/pci/devices/%04x:%02x:%02x.%x",
-                     (unsigned int)(domain & 0xffffu), bus, devno, fn);
+                     (unsigned int)domain, bus, devno, fn);
             (void)resolve_sysfs_realpath_buf(pdir, phys_id, sizeof(phys_id));
         }
         if (phys_id[0] == '\0') {
@@ -2001,7 +2219,10 @@ static void probe_linux_mali_kbase(
             attach_device_node_access(env, dev_node, &dev, warnings_list);
         }
         read_driver_and_version(env, phys_dir, &dev, NULL, 0, 1);
-        read_devfreq_info(env, phys_dir, &dev);
+        char rt_buf[64];
+        RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+        attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+        read_devfreq_info(env, phys_dir, runtime_status_allows_wake_reads(rt_kind), &dev);
         read_iommu_group_into_list(env, phys_dir, &iommu);
         attach_numa_node(env, phys_dir, &dev);
 
@@ -2038,6 +2259,23 @@ static void probe_linux_mali_kbase(
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
     closedir(d);
+}
+
+static void attach_kgsl_max_gpuclk_fallback(
+    ErlNifEnv *env,
+    const char *cdir,
+    int rt_safe,
+    ERL_NIF_TERM *dev
+) {
+    if (!rt_safe) return;
+    char path[PATH_MAX];
+    uint64_t uv = 0;
+    ERL_NIF_TERM dummy;
+    if (!enif_get_map_value(env, *dev, enif_make_atom(env, "max_freq_khz"), &dummy) &&
+        join_path(path, sizeof(path), cdir, "/max_gpuclk") &&
+        read_file_u64_base(path, 10, &uv) && uv >= 1000000ULL) {
+        map_put(env, dev, "max_freq_khz", enif_make_uint64(env, uv / 1000ULL));
+    }
 }
 
 static void probe_linux_adreno_and_kgsl(
@@ -2084,7 +2322,10 @@ static void probe_linux_adreno_and_kgsl(
                 }
             }
             read_driver_and_version(env, phys_dir, &dev, NULL, 0, 1);
-            read_devfreq_info(env, phys_dir, &dev);
+            char rt_buf[64];
+            RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+            attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+            read_devfreq_info(env, phys_dir, runtime_status_allows_wake_reads(rt_kind), &dev);
             read_iommu_group_into_list(env, phys_dir, &iommu);
             attach_numa_node(env, phys_dir, &dev);
 
@@ -2136,18 +2377,16 @@ static void probe_linux_adreno_and_kgsl(
         char drv[128] = "";
         read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
         if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "kgsl"));
-        read_devfreq_info(env, phys_dir, &dev);
+        char rt_buf[64];
+        RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+        attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+        int rt_safe = runtime_status_allows_wake_reads(rt_kind);
+        read_devfreq_info(env, phys_dir, rt_safe, &dev);
         read_iommu_group_into_list(env, phys_dir, &iommu);
         attach_numa_node(env, phys_dir, &dev);
 
+        attach_kgsl_max_gpuclk_fallback(env, cdir, rt_safe, &dev);
         char path[PATH_MAX], sbuf[128];
-        uint64_t uv = 0;
-        ERL_NIF_TERM dummy;
-        if (!enif_get_map_value(env, dev, enif_make_atom(env, "max_freq_khz"), &dummy) &&
-            join_path(path, sizeof(path), cdir, "/max_gpuclk") &&
-            read_file_u64_base(path, 10, &uv) && uv >= 1000000ULL) {
-            map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, uv / 1000ULL));
-        }
         if (join_path(path, sizeof(path), cdir, "/gpu_model") && read_file_str(path, sbuf, sizeof(sbuf)))
             map_put(env, &dev, "model", make_bin(env, sbuf));
         if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)))
@@ -2207,7 +2446,10 @@ static void probe_linux_nvgpu(
         char drv[128] = "";
         read_driver_and_version(env, phys_dir, &dev, drv, sizeof(drv), 1);
         if (drv[0] == '\0') map_put(env, &dev, "driver", make_bin(env, "gk20a"));
-        read_devfreq_info(env, phys_dir, &dev);
+        char rt_buf[64];
+        RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+        attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+        read_devfreq_info(env, phys_dir, runtime_status_allows_wake_reads(rt_kind), &dev);
         read_iommu_group_into_list(env, phys_dir, &iommu);
         attach_numa_node(env, phys_dir, &dev);
 
@@ -2257,6 +2499,39 @@ static int is_nvidia_placeholder(const char *v) {
     return 0;
 }
 
+static int is_char_dev_path(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISCHR(st.st_mode);
+}
+
+static void check_nvidia_dev_node_paths(
+    ErlNifEnv *env,
+    const char *dev_node,
+    const char *ctl_node,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *warnings_list
+) {
+    if (is_char_dev_path(dev_node)) {
+        map_put(env, dev, "device_path", make_bin(env, dev_node));
+        int dev_rw = (access(dev_node, R_OK | W_OK) == 0);
+        int ctl_rw = 0;
+        if (is_char_dev_path(ctl_node)) {
+            ctl_rw = (access(ctl_node, R_OK | W_OK) == 0);
+        } else {
+            char wbuf[512];
+            if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", ctl_node)) {
+                *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+            }
+        }
+        map_put(env, dev, "accessible", enif_make_atom(env, (dev_rw && ctl_rw) ? "true" : "false"));
+    } else {
+        char wbuf[512];
+        if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", dev_node)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+    }
+}
+
 static void probe_linux_nvidia_proc(
     ErlNifEnv *env,
     ERL_NIF_TERM *devices_list,
@@ -2286,8 +2561,7 @@ static void probe_linux_nvidia_proc(
         }
     }
 
-    struct stat st;
-    int has_uvm = (lstat("/dev/nvidia-uvm", &st) == 0);
+    int has_uvm = is_char_dev_path("/dev/nvidia-uvm");
     int uvm_rw = has_uvm ? (access("/dev/nvidia-uvm", R_OK | W_OK) == 0) : 0;
 
     const char *gpus_dir = "/proc/driver/nvidia/gpus";
@@ -2361,10 +2635,14 @@ static void probe_linux_nvidia_proc(
         if (join_path(pci_lookup, sizeof(pci_lookup), "/sys/bus/pci/devices/", slot) &&
             resolve_sysfs_realpath_buf(pci_lookup, phys_dir, sizeof(phys_dir))) {
             map_put(env, &dev, "id", make_bin(env, phys_dir));
-            attach_pci_info(env, phys_dir, &dev);
+            char rt_buf[64];
+            RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+            attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
+            int rt_safe = runtime_status_allows_wake_reads(rt_kind);
+            attach_pci_info(env, phys_dir, rt_safe, &dev);
             attach_numa_node(env, phys_dir, &dev);
             read_iommu_group_into_list(env, phys_dir, &iommu);
-            read_devfreq_info(env, phys_dir, &dev);
+            read_devfreq_info(env, phys_dir, rt_safe, &dev);
             if (has_nonempty_devfreq_dir(phys_dir)) {
                 map_put_bin_key(env, &details, "nvidia.has_devfreq", enif_make_atom(env, "true"));
             }
@@ -2376,6 +2654,7 @@ static void probe_linux_nvidia_proc(
             ERL_NIF_TERM pci = enif_make_new_map(env);
             map_put(env, &pci, "slot", make_bin(env, slot));
             map_put(env, &dev, "pci", pci);
+            map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, "unreadable"));
         }
 
         char name_buf[64] = "";
@@ -2383,23 +2662,7 @@ static void probe_linux_nvidia_proc(
             snprintf(name_buf, sizeof(name_buf), "nvidia%llu", (unsigned long long)minor);
             char dev_node[64];
             snprintf(dev_node, sizeof(dev_node), "/dev/nvidia%llu", (unsigned long long)minor);
-            if (lstat(dev_node, &st) == 0) {
-                map_put(env, &dev, "device_path", make_bin(env, dev_node));
-                int dev_rw = (access(dev_node, R_OK | W_OK) == 0);
-                int ctl_rw = 0;
-                if (lstat("/dev/nvidiactl", &st) == 0) {
-                    ctl_rw = (access("/dev/nvidiactl", R_OK | W_OK) == 0);
-                } else {
-                    *warnings_list = enif_make_list_cell(
-                        env, make_bin(env, "missing_device_node:/dev/nvidiactl"), *warnings_list);
-                }
-                map_put(env, &dev, "accessible", enif_make_atom(env, (dev_rw && ctl_rw) ? "true" : "false"));
-            } else {
-                char wbuf[128];
-                if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", dev_node)) {
-                    *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
-                }
-            }
+            check_nvidia_dev_node_paths(env, dev_node, "/dev/nvidiactl", &dev, warnings_list);
 
             /* Count active MIG instances only (empty mig/ dir must not claim MIG active). */
             char mig_dir[128];
@@ -2526,13 +2789,11 @@ static void probe_linux_pci_gpus(
         map_put(env, &dev, "state", enif_make_atom(env, state_atom));
         map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "pci"));
 
-        char rt_path[PATH_MAX], rt_buf[64];
-        if (join_path(rt_path, sizeof(rt_path), phys_dir, "/power/runtime_status") &&
-            read_file_str(rt_path, rt_buf, sizeof(rt_buf))) {
-            map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, rt_buf));
-        }
+        char rt_buf[64];
+        RuntimeStatusKind rt_kind = read_runtime_status(phys_dir, rt_buf, sizeof(rt_buf));
+        attach_runtime_status_detail(env, rt_kind, rt_buf, &details);
 
-        attach_pci_info(env, phys_dir, &dev);
+        attach_pci_info(env, phys_dir, runtime_status_allows_wake_reads(rt_kind), &dev);
         attach_numa_node(env, phys_dir, &dev);
         read_iommu_group_into_list(env, phys_dir, &iommu);
 
