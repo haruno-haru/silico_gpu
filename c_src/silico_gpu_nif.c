@@ -795,6 +795,7 @@ static int read_file_i64(const char *path, int64_t *out) {
 #define MAX_KFD_KEY_BYTES 63
 #define MAX_KFD_VAL_BYTES 63
 
+/* Returns 1 on line read, 0 on clean EOF, -1 on stream read error (or invalid args). */
 static int read_line_bounded(
     FILE *f,
     char *buf,
@@ -807,7 +808,9 @@ static int read_line_bounded(
     if (out_len) *out_len = 0;
     if (out_truncated) *out_truncated = 0;
     if (out_has_nul) *out_has_nul = 0;
-    if (!f || !buf || cap == 0) return 0;
+    if (!f || !buf || cap == 0) return -1;
+    if (ferror(f)) return -1;
+    if (feof(f)) return 0;
 
     size_t len = 0;
     int truncated = 0;
@@ -833,7 +836,7 @@ static int read_line_bounded(
     }
     if (ferror(f)) {
         buf[0] = '\0';
-        return 0;
+        return -1;
     }
     if (!saw_any) {
         return 0;
@@ -1797,7 +1800,8 @@ static uint64_t sum_kfd_fb_vram(const char *mem_banks_dir) {
         char line[MAX_PROC_LINE_BYTES + 1];
         size_t line_len = 0;
         int truncated = 0, has_nul = 0;
-        while (read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+        int line_rc;
+        while ((line_rc = read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) > 0) {
             if (truncated || has_nul || line_len == 0) continue;
             char key[MAX_KFD_KEY_BYTES + 1];
             uint64_t val = 0;
@@ -1810,7 +1814,9 @@ static uint64_t sum_kfd_fb_vram(const char *mem_banks_dir) {
                 }
             }
         }
+        int io_err = (line_rc < 0) || ferror(f);
         fclose(f);
+        if (io_err) continue;
         if (has_heap_type && (heap_type == 1 || heap_type == 2) && size_bytes > 0) {
             if (size_bytes > UINT64_MAX - total) {
                 total = UINT64_MAX;
@@ -1852,7 +1858,8 @@ static void probe_linux_kfd(
         char line[MAX_PROC_LINE_BYTES + 1];
         size_t line_len = 0;
         int truncated = 0, has_nul = 0;
-        while (read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+        int line_rc;
+        while ((line_rc = read_line_bounded(f, line, sizeof(line), &line_len, &truncated, &has_nul)) > 0) {
             if (truncated || has_nul || line_len == 0) continue;
             char key[MAX_KFD_KEY_BYTES + 1];
             uint64_t val = 0;
@@ -1869,7 +1876,9 @@ static void probe_linux_kfd(
                 else if (strcmp(key, "location_id") == 0) loc_id = val;
             }
         }
+        int io_err = (line_rc < 0) || ferror(f);
         fclose(f);
+        if (io_err) continue;
         if (simd == 0 && gfx_ver == 0) continue;
 
         char phys_id[PATH_MAX] = "";
@@ -2304,7 +2313,8 @@ static void probe_linux_nvidia_proc(
         char line[MAX_PROC_LINE_BYTES + 1];
         size_t line_len = 0;
         int truncated = 0, has_nul = 0;
-        while (read_line_bounded(inf, line, sizeof(line), &line_len, &truncated, &has_nul)) {
+        int line_rc;
+        while ((line_rc = read_line_bounded(inf, line, sizeof(line), &line_len, &truncated, &has_nul)) > 0) {
             if (truncated || has_nul || line_len == 0) continue;
             char *colon = strchr(line, ':');
             if (!colon) continue;
@@ -2337,7 +2347,9 @@ static void probe_linux_nvidia_proc(
                 excluded = (strcasecmp(v, "yes") == 0);
             }
         }
+        int io_err = (line_rc < 0) || ferror(inf);
         fclose(inf);
+        if (io_err) continue;
 
         if (slot[0] == '\0') copy_str_bounded(slot, sizeof(slot), ent->d_name);
 
