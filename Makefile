@@ -30,7 +30,7 @@ else ifneq ($(findstring wasm,$(BUILD_TARGETS)),)
   SKIP_NIF := 1
 endif
 
-.PHONY: all clean
+.PHONY: all clean test-c
 
 ifdef SKIP_NIF
 all:
@@ -107,14 +107,15 @@ ifeq ($(TARGET_OS),Darwin)
   NIF_LDLIBS = -framework IOKit -framework CoreFoundation
 else
   NIF_LDFLAGS = -shared
+  NIF_LDLIBS =
   ifeq ($(TARGET_OS),Linux)
     # Align ELF PT_LOAD segments to 64 KiB on 64-bit Linux targets so binaries run across
     # 4 KiB, 16 KiB, and 64 KiB page-size kernels.
     ifneq ($(or $(findstring aarch64,$(TARGET_ARCH)),$(findstring arm64,$(TARGET_ARCH)),$(findstring x86_64,$(TARGET_ARCH)),$(findstring amd64,$(TARGET_ARCH)),$(findstring riscv64,$(TARGET_ARCH)),$(findstring ppc64,$(TARGET_ARCH)),$(findstring loongarch64,$(TARGET_ARCH))),)
       NIF_LDFLAGS += -Wl,-z,max-page-size=65536
     endif
+    NIF_LDLIBS = -ldl -pthread
   endif
-  NIF_LDLIBS =
 endif
 
 all: $(NIF_SO)
@@ -124,5 +125,15 @@ $(NIF_SO): $(SRC) Makefile
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 endif
 
+HOST_OS := $(shell uname -s)
+
 clean:
 	rm -f "$(NIF_SO)"
+
+test-c:
+ifeq ($(HOST_OS),Linux)
+	sh test/c_fixtures/run_linux_c_tests.sh
+else
+	@ echo "test-c requires Linux (current host: $(HOST_OS))" >&2
+	@ exit 1
+endif

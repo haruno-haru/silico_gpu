@@ -54,9 +54,29 @@ defmodule Silico.GPUTest do
 
   test "supports :pure_erlang method and enforces strict live-probe options" do
     assert {:ok, %Snapshot{probe: %Probe{method: :pure_erlang}}} = GPU.probe(method: :pure_erlang)
+    assert {:ok, %Snapshot{vsn: 1} = base} = GPU.probe(nvml: false)
+
+    has_linux_nvidia_pci? =
+      base.host.os == :linux and
+        Enum.any?(base.devices, fn d ->
+          d.family == "nvidia" and d.driver == "nvidia" and d.bus == :pci and d.state == :ready
+        end)
+
+    if not has_linux_nvidia_pci? do
+      assert {:ok, %Snapshot{probe: nvml_probe}} = GPU.probe(nvml: true)
+      assert nvml_probe.complete == base.probe.complete
+      assert nvml_probe.warnings == base.probe.warnings
+    end
+
     assert {:error, {:unknown_options, [:force_refresh]}} = GPU.probe(force_refresh: true)
     assert {:error, {:invalid_method, :beam}} = GPU.probe(method: :beam)
     assert {:error, {:invalid_method, :bogus}} = GPU.probe(method: :bogus)
+    assert {:error, {:invalid_nvml, "yes"}} = GPU.probe(nvml: "yes")
+    assert {:error, {:invalid_nvml, "/tmp/libnvml.so"}} = GPU.probe(nvml: "/tmp/libnvml.so")
+    assert {:error, :nvml_requires_nif} = GPU.probe(method: :pure_erlang, nvml: true)
+    assert {:error, :nvml_requires_nif} = GPU.devices(method: :pure_erlang, nvml: true)
+    assert {:error, :nvml_requires_nif} = GPU.capabilities(method: :pure_erlang, nvml: true)
+    assert {:error, :nvml_requires_nif} = GPU.format_devices(method: :pure_erlang, nvml: true)
   end
 
   test "matches full normalized snapshot between :nif and :pure_erlang" do
@@ -75,7 +95,15 @@ defmodule Silico.GPUTest do
       Enum.zip(nif_snap.devices, pure_snap.devices)
       |> Enum.each(fn {d1, d2} ->
         assert is_integer(d1.cur_freq_khz) == is_integer(d2.cur_freq_khz)
-        assert %{d1 | cur_freq_khz: nil} == %{d2 | cur_freq_khz: nil}
+
+        if d1.pci && d2.pci do
+          assert is_integer(d1.pci.current_link_speed_mts) ==
+                   is_integer(d2.pci.current_link_speed_mts)
+
+          assert is_integer(d1.pci.current_link_width) == is_integer(d2.pci.current_link_width)
+        end
+
+        assert strip_live_fields(d1) == strip_live_fields(d2)
       end)
 
       assert {:ok, nif_caps} = GPU.capabilities(nif_snap)
@@ -136,5 +164,177 @@ defmodule Silico.GPUTest do
     assert gpu.vram_bytes == nil
     assert pci.current_link_speed_mts == 16000
     assert pci.current_link_width == 16
+  end
+
+  test "formats PCIe upstream bottlenecks and maps NVML enrichment into typed structs" do
+    raw = %{
+      os: :linux,
+      arch: :x86_64,
+      kernel_release: "5.15.0-91-generic",
+      complete: true,
+      warnings: [],
+      raw_devices: [
+        %{
+          id: "/sys/devices/pci0000:00/0000:00:02.4/0000:06:00.0",
+          name: "nvidia0",
+          vendor: "NVIDIA",
+          family: "nvidia",
+          model: "NVIDIA GeForce RTX 5090",
+          bus: :pci,
+          driver: "nvidia",
+          driver_version: "610.57.04",
+          phase: 1,
+          priority: 10,
+          state: :ready,
+          device_path: "/dev/nvidia0",
+          accessible: true,
+          pci: %{
+            slot: "0000:06:00.0",
+            vendor_id: 0x10DE,
+            device_id: 0x2B85,
+            pci_class: 0x030000,
+            current_link_speed_raw: "2.5 GT/s PCIe",
+            current_link_width: 16,
+            max_link_speed_raw: "32.0 GT/s PCIe",
+            max_link_width: 16,
+            upstream_ports: [%{max_link_speed_raw: "16.0 GT/s PCIe", max_link_width: 32}]
+          },
+          details: %{"linux.power_runtime_status" => "active"}
+        }
+      ]
+    }
+
+    base_erl = :silico_gpu.normalize_raw(raw, :nif)
+
+    enriched_erl =
+      :silico_gpu_nvml.enrich(base_erl, true, fn ["0000:06:00.0"] ->
+        {:ok,
+         %{
+           cuda_driver_version: 13030,
+           warnings: [],
+           devices: %{
+             "0000:06:00.0" => %{
+               vram_total_bytes: 34_190_917_632,
+               cc_major: 12,
+               cc_minor: 0,
+               arch_enum: 10,
+               gpu_cores: 21_760,
+               max_clock_sm_mhz: 3150,
+               max_clock_mem_mhz: 14_001,
+               pcie_device_max_gen: 5,
+               pcie_system_max_gen: 4,
+               pcie_system_max_width: 16,
+               power_limit_default_mw: 600_000,
+               power_limit_enforced_mw: 400_000
+             }
+           }
+         }}
+      end)
+
+    snap = GPU.from_erlang(enriched_erl)
+    assert [%Device{pci: %PCI{} = pci} = gpu] = snap.devices
+    assert gpu.architecture == "sm_120"
+    assert gpu.vram_bytes == 34_190_917_632
+    assert gpu.compute_units == nil
+    assert gpu.max_freq_khz == 3_150_000
+    assert pci.max_link_speed_mts == 32000
+    assert gpu.details["pci.upstream_max_link_speed_mts"] == 16000
+    assert gpu.details["pci.upstream_max_link_width"] == 32
+    assert gpu.details["nvml.architecture"] == "blackwell"
+    assert gpu.details["nvml.cuda_driver_version"] == "13.3"
+    assert gpu.details["nvml.gpu_cores"] == 21_760
+
+    assert {:ok, caps} = GPU.capabilities(snap)
+    assert caps["gpu.dedicated_vram_bytes"] == 34_190_917_632
+
+    assert {:ok, summary} = GPU.format_devices(snap)
+    assert summary =~ "pci=10de:2b85@2.5GT/s x16 (max 16.0GT/s, card 32.0GT/s)"
+
+    asym_raw = %{
+      os: :linux,
+      arch: :x86_64,
+      raw_devices: [
+        %{
+          id: "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0/0000:03:00.0",
+          name: "nvidia0",
+          vendor: "NVIDIA",
+          family: "nvidia",
+          bus: :pci,
+          driver: "nvidia",
+          state: :ready,
+          pci: %{
+            slot: "0000:03:00.0",
+            vendor_id: 0x10DE,
+            device_id: 0x2B85,
+            current_link_speed_raw: "32.0 GT/s PCIe",
+            current_link_width: 16,
+            max_link_speed_raw: "32.0 GT/s PCIe",
+            max_link_width: 16,
+            upstream_ports: [
+              %{max_link_speed_raw: "32.0 GT/s PCIe", max_link_width: 16},
+              %{max_link_speed_raw: "32.0 GT/s PCIe", max_link_width: 8},
+              %{max_link_speed_raw: "32.0 GT/s PCIe", max_link_width: 8}
+            ]
+          }
+        }
+      ]
+    }
+
+    asym_snap = :silico_gpu.normalize_raw(asym_raw, :nif) |> GPU.from_erlang()
+    assert [%Device{} = asym_dev] = asym_snap.devices
+    assert asym_dev.details["pci.upstream_max_link_width"] == 8
+    assert asym_dev.details["pci.direct_partner_max_link_width"] == 16
+    assert {:ok, asym_summary} = GPU.format_devices(asym_snap)
+    assert asym_summary =~ "pci=10de:2b85@32.0GT/s x16 (path x8)"
+
+    idle_cross_raw = %{
+      os: :linux,
+      arch: :x86_64,
+      raw_devices: [
+        %{
+          id: "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0/0000:03:00.0",
+          name: "nvidia0",
+          vendor: "NVIDIA",
+          family: "nvidia",
+          bus: :pci,
+          driver: "nvidia",
+          state: :ready,
+          pci: %{
+            slot: "0000:03:00.0",
+            vendor_id: 0x10DE,
+            device_id: 0x2B85,
+            current_link_speed_raw: "2.5 GT/s PCIe",
+            current_link_width: 4,
+            max_link_speed_raw: "32.0 GT/s PCIe",
+            max_link_width: 16,
+            upstream_ports: [
+              %{max_link_speed_raw: "32.0 GT/s PCIe", max_link_width: 4},
+              %{max_link_speed_raw: "8.0 GT/s PCIe", max_link_width: 8},
+              %{max_link_speed_raw: "8.0 GT/s PCIe", max_link_width: 8}
+            ]
+          }
+        }
+      ]
+    }
+
+    idle_cross_snap = :silico_gpu.normalize_raw(idle_cross_raw, :nif) |> GPU.from_erlang()
+    assert {:ok, idle_cross_summary} = GPU.format_devices(idle_cross_snap)
+
+    assert idle_cross_summary =~
+             "pci=10de:2b85@2.5GT/s x4 (max 32.0GT/s, path 8.0GT/s x8, card x16)"
+
+    assert is_binary(Jason.encode!(idle_cross_snap))
+  end
+
+  defp strip_live_fields(%Device{pci: %PCI{} = pci} = dev) do
+    %{
+      dev
+      | cur_freq_khz: nil,
+        pci: %{pci | current_link_speed_mts: nil, current_link_width: nil}
+    }
+  end
+
+  defp strip_live_fields(%Device{} = dev) do
+    %{dev | cur_freq_khz: nil}
   end
 end

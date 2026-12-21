@@ -79,6 +79,11 @@ jobs:
           readelf -W -l priv/silico_gpu_nif.so | grep LOAD
           readelf -W -l priv/silico_gpu_nif.so | awk '$1 == "LOAD" { if ($NF != "0x10000") exit 1 }'
 
+      - name: Linux C fixture and fake NVML integration tests
+        if: startsWith(matrix.os, 'ubuntu-')
+        run: |
+          make test-c
+
       - name: Erlang (rebar3 + SILICO_GPU_NO_NIF=1)
         env:
           SILICO_GPU_NO_NIF: "1"

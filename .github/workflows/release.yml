@@ -106,6 +106,7 @@ jobs:
                 halt(0).
               "
               rm -rf ebin
+              make test-c
               tar -C priv -czf "dist/silico_gpu-nif-2.16-${{ matrix.target }}.tar.gz" silico_gpu_nif.so
             '
           else
@@ -122,6 +123,7 @@ jobs:
                 halt(0).
               "
               rm -rf ebin
+              make test-c
               tar -C priv -czf "dist/silico_gpu-nif-2.16-${{ matrix.target }}.tar.gz" silico_gpu_nif.so
             '
           fi

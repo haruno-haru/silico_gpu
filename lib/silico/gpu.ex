@@ -21,20 +21,49 @@ defmodule Silico.GPU do
 
   ## Read-Only & Zero-Wake Guarantee
 
-  - Never `open()`s GPU `/dev/*` nodes, never initializes OpenGL, Vulkan, CUDA,
-    ROCm, or Metal contexts, and never wakes runtime-suspended (D3cold) discrete
-    GPUs.
+  - By default (`nvml: false`), `silico_gpu` never `open()`s GPU `/dev/*` nodes,
+    never loads vendor shared libraries (`libnvidia-ml.so.1` / `Metal.framework`),
+    never initializes OpenGL, Vulkan, CUDA, ROCm, or Metal contexts, and gates
+    Linux PCIe link, upstream bridge, and `devfreq`/KGSL clock sysfs reads (across
+    both PCI and SoC probes) on `power/runtime_status` (allowing wake-capable
+    reads only when `"active"` or genuinely absent via `ENOENT` on kernels without
+    `CONFIG_PM`, and recording `"unreadable"` while failing closed on `ENOTDIR`,
+    read errors, empty/unknown/malformed/non-UTF-8/NUL/truncated values, or
+    unresolved PCI sysfs fallbacks so runtime-suspended `D3cold` GPUs are not
+    woken). Note that Linux
+    sysfs has no atomic check-and-read primitive, so a small TOCTOU window remains
+    if a device suspends immediately after `power/runtime_status` is sampled.
+  - When `:nvml` is explicitly enabled (`nvml: true`), `silico_gpu` lazily loads
+    `libnvidia-ml.so.1` via the C11 NIF only when at least one eligible Linux
+    NVIDIA PCI GPU is discovered (runtime PM status `"active"` or genuinely absent
+    via `ENOENT` on kernels without `CONFIG_PM`, and confirmed accessible
+    `/dev/nvidiaN` + `/dev/nvidiactl` character device nodes; DRM
+    `/dev/dri/renderD*` access or non-device files alone do not admit NVML). NVML itself opens `/dev/nvidia*` and initializes
+    the NVIDIA management library (which may wake target/active NVIDIA GPUs) while
+    performing strictly read-only, non-PII queries.
   - Excludes display-only KMS controllers, BMC/2D framebuffers, and software
     rasterizers.
 
-  ## Probe Methods
+  ## Probe Options
 
-  - `:auto` (default) -- uses the optional zero-dependency C11 NIF when loaded,
-    falling back to pure-Erlang OS probing (Linux `sysfs`/`procfs` or macOS `ioreg`).
-  - `:nif` -- requires the C11 NIF (`IOKit` on macOS; read-only `sysfs`/`procfs` +
-    `lstat`/`access` on Linux).
-  - `:pure_erlang` -- never uses the NIF; reads Linux `sysfs`/`procfs` or macOS
-    `ioreg` directly in pure Erlang.
+  - `:method` (`:auto` default) --
+    - `:auto` uses the optional zero-dependency C11 NIF when loaded, falling back to
+      pure-Erlang OS probing (Linux `sysfs`/`procfs` or macOS `ioreg`).
+    - `:nif` requires the C11 NIF (`IOKit` on macOS; read-only `sysfs`/`procfs` +
+      `stat`/`lstat`/`access` on Linux).
+    - `:pure_erlang` never uses the NIF; reads Linux `sysfs`/`procfs` or macOS
+      `ioreg` directly in pure Erlang.
+  - `:nvml` (`false` default) -- when `true`, performs opt-in read-only NVML C ABI
+    enrichment (`libnvidia-ml.so.1`) on Linux for eligible PCI GPUs bound to the
+    `nvidia` driver (skipping non-`"active"`/`"unreadable"` devices as `:suspended`
+    and devices without accessible `/dev/nvidiaN` + `/dev/nvidiactl` nodes as
+    `:inaccessible`). Requires the C11 NIF (`method: :pure_erlang, nvml: true`
+    returns `{:error, :nvml_requires_nif}`). Never loads `libnvidia-ml.so.1` when
+    `false` or when no eligible Linux NVIDIA GPUs are present. Uses shared
+    non-blocking dirty I/O session admission (`"nvml_unavailable:busy"` on
+    concurrent contention; on hosts with `> 64` eligible GPUs, a mid-chunk busy
+    result preserves earlier chunks, skips remaining chunks, and sets
+    `probe.complete` to `false`).
 
   To disable NIF compilation and loading, set `SILICO_GPU_NO_NIF=1` or
   `SILICO_GPU_PURE_ERLANG=1`, or configure `config :silico_gpu, nif: false`.
@@ -43,7 +72,7 @@ defmodule Silico.GPU do
 
   alias Silico.GPU.Types.{Device, Host, PCI, Probe, Snapshot}
 
-  @type opt :: {:method, :auto | :nif | :pure_erlang}
+  @type opt :: {:method, :auto | :nif | :pure_erlang} | {:nvml, boolean()}
 
   @doc "Returns `true` if the optional C11 NIF is loaded and enabled in the current BEAM node."
   @spec nif_loaded?() :: boolean()
@@ -129,7 +158,7 @@ defmodule Silico.GPU do
   end
 
   defp normalize_opts(opts) do
-    case Keyword.validate(opts, method: :auto) do
+    case Keyword.validate(opts, method: :auto, nvml: false) do
       {:ok, valid} ->
         {:ok, Map.new(valid)}
 

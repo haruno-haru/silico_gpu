@@ -14,7 +14,7 @@
 ]).
 
 -type method_opt() :: auto | nif | pure_erlang.
--type opts() :: #{method => method_opt()}.
+-type opts() :: #{method => method_opt(), nvml => boolean()}.
 
 -spec nif_loaded() -> boolean().
 nif_loaded() ->
@@ -29,7 +29,7 @@ probe() ->
 -spec probe(opts()) -> {ok, map()} | {error, term()}.
 probe(Opts) when is_map(Opts) ->
     case validate_opts(Opts) of
-        {ok, Method} -> do_probe(Method);
+        {ok, Method, Nvml} -> do_probe(Method, Nvml);
         {error, _} = Err -> Err
     end.
 
@@ -79,15 +79,21 @@ format_devices(Opts) when is_map(Opts) ->
 %% ---------------- Option Validation & Live Dispatch ----------------
 
 validate_opts(Opts) ->
-    Unknown = lists:sort([K || K <- maps:keys(Opts), K =/= method]),
+    Unknown = lists:sort([K || K <- maps:keys(Opts), K =/= method, K =/= nvml]),
     case Unknown of
         [_ | _] ->
             {error, {unknown_options, Unknown}};
         [] ->
             Method = maps:get(method, Opts, auto),
             case validate_method(Method) of
-                ok -> {ok, Method};
-                Err -> Err
+                ok ->
+                    Nvml = maps:get(nvml, Opts, false),
+                    case validate_nvml(Nvml) of
+                        ok -> {ok, Method, Nvml};
+                        Err -> Err
+                    end;
+                Err ->
+                    Err
             end
     end.
 
@@ -96,32 +102,51 @@ validate_method(nif) -> ok;
 validate_method(pure_erlang) -> ok;
 validate_method(Other) -> {error, {invalid_method, Other}}.
 
-do_probe(auto) ->
+validate_nvml(B) when is_boolean(B) -> ok;
+validate_nvml(Other) -> {error, {invalid_nvml, Other}}.
+
+do_probe(pure_erlang, true) ->
+    {error, nvml_requires_nif};
+do_probe(Method, Nvml) ->
+    case do_base_probe(Method) of
+        {ok, Snap, NifAvailable} ->
+            case Nvml of
+                false -> {ok, Snap};
+                true -> {ok, silico_gpu_nvml:enrich(Snap, NifAvailable)}
+            end;
+        {error, _} = Err ->
+            Err
+    end.
+
+do_base_probe(auto) ->
     case silico_gpu_nif:nif_disabled() of
         true ->
-            probe_pure_erlang();
+            wrap_pure_probe(probe_pure_erlang());
         false ->
             case silico_gpu_nif:probe_raw() of
                 {ok, Raw} ->
-                    {ok, silico_gpu_normalize:normalize(Raw, nif)};
+                    {ok, silico_gpu_normalize:normalize(Raw, nif), true};
                 {error, unsupported_os} ->
                     {error, unsupported_os};
                 {error, _} ->
-                    probe_pure_erlang()
+                    wrap_pure_probe(probe_pure_erlang())
             end
     end;
-do_probe(nif) ->
+do_base_probe(nif) ->
     case silico_gpu_nif:nif_disabled() of
         true ->
             {error, nif_not_loaded};
         false ->
             case silico_gpu_nif:probe_raw() of
-                {ok, Raw} -> {ok, silico_gpu_normalize:normalize(Raw, nif)};
+                {ok, Raw} -> {ok, silico_gpu_normalize:normalize(Raw, nif), true};
                 {error, Reason} -> {error, Reason}
             end
     end;
-do_probe(pure_erlang) ->
-    probe_pure_erlang().
+do_base_probe(pure_erlang) ->
+    wrap_pure_probe(probe_pure_erlang()).
+
+wrap_pure_probe({ok, Snap}) -> {ok, Snap, false};
+wrap_pure_probe({error, _} = Err) -> Err.
 
 probe_pure_erlang() ->
     case silico_gpu_normalize:detect_host() of

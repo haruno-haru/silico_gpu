@@ -63,6 +63,32 @@ live_host_probe_and_parity_test() ->
             ok
     end,
 
+    %% Default nvml => false matches default probe; live nvml => true on non-NVIDIA hosts
+    %% emits no extra warnings and does not map libnvidia-ml on Linux.
+    {ok, FalseSnap} = silico_gpu:probe(#{nvml => false}),
+    ?assertEqual(1, maps:get(vsn, FalseSnap)),
+    ?assertEqual(maps:get(host, Snap), maps:get(host, FalseSnap)),
+    ?assertEqual(length(Devs), length(maps:get(devices, FalseSnap))),
+    case has_linux_nvidia_pci_candidate(Snap) of
+        true ->
+            ok;
+        false ->
+            {ok, NvmlSnap} = silico_gpu:probe(#{nvml => true}),
+            ?assertEqual(maps:get(complete, Probe), maps:get(complete, maps:get(probe, NvmlSnap))),
+            ?assertEqual(maps:get(warnings, Probe), maps:get(warnings, maps:get(probe, NvmlSnap))),
+            case maps:get(os, Host) of
+                linux ->
+                    case file:read_file("/proc/self/maps") of
+                        {ok, MapsBin} ->
+                            ?assertEqual(nomatch, binary:match(MapsBin, <<"libnvidia-ml">>));
+                        _ ->
+                            ok
+                    end;
+                _ ->
+                    ok
+            end
+    end,
+
     case erlang:function_exported(json, encode, 1) of
         true ->
             Encoded = iolist_to_binary(json:encode(Snap)),
@@ -75,8 +101,45 @@ live_host_probe_and_parity_test() ->
 strict_option_validation_test() ->
     ?assertMatch({error, {unknown_options, [force_refresh]}}, silico_gpu:probe(#{force_refresh => true})),
     ?assertMatch({error, {unknown_options, [alpha, zeta]}}, silico_gpu:probe(#{zeta => 1, alpha => 2})),
+    ?assertMatch({error, {unknown_options, [bogus]}}, silico_gpu:probe(#{bogus => 1, method => bad, nvml => bad})),
     ?assertMatch({error, {invalid_method, beam}}, silico_gpu:probe(#{method => beam})),
-    ?assertMatch({error, {invalid_method, bogus}}, silico_gpu:probe(#{method => bogus})).
+    ?assertMatch({error, {invalid_method, bogus}}, silico_gpu:probe(#{method => bogus})),
+    ?assertMatch({error, {invalid_method, bad}}, silico_gpu:probe(#{method => bad, nvml => <<"bad">>})),
+    ?assertMatch({error, {invalid_nvml, <<"yes">>}}, silico_gpu:probe(#{nvml => <<"yes">>})),
+    ?assertMatch({error, {invalid_nvml, 1}}, silico_gpu:probe(#{nvml => 1})),
+    ?assertMatch({error, {invalid_nvml, "/tmp/custom.so"}}, silico_gpu:probe(#{nvml => "/tmp/custom.so"})),
+    ?assertEqual({error, nvml_requires_nif}, silico_gpu:probe(#{method => pure_erlang, nvml => true})),
+    ?assertEqual({error, nvml_requires_nif}, silico_gpu:devices(#{method => pure_erlang, nvml => true})),
+    ?assertEqual({error, nvml_requires_nif}, silico_gpu:capabilities(#{method => pure_erlang, nvml => true})),
+    ?assertEqual({error, nvml_requires_nif}, silico_gpu:format_devices(#{method => pure_erlang, nvml => true})),
+    case silico_gpu:nif_loaded() of
+        false ->
+            ?assertEqual({error, nif_not_loaded}, silico_gpu:probe(#{method => nif, nvml => true}));
+        true ->
+            ?assertEqual({ok, #{devices => #{}, warnings => []}}, silico_gpu_nif:nvml_query([])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query(not_a_list)),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<>>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<".">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"abc">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"::::">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"deadbeef">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"0000:06:00.8">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"0000:06:20.0">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"0000:06:ff.0">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"0000:06:00.0;bad">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([binary:copy(<<"0">>, 32)])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query([<<"0000:06:00.0">> | <<"improper">>])),
+            ?assertError(badarg, silico_gpu_nif:nvml_query(lists:duplicate(65, <<"0000:06:00.0">>))),
+            case os:type() of
+                {unix, darwin} ->
+                    ?assertEqual(
+                        {ok, #{devices => #{}, warnings => [<<"nvml_unavailable:unsupported_os">>]}},
+                        silico_gpu_nif:nvml_query([<<"0000:00:00.0">>])
+                    );
+                _ ->
+                    ok
+            end
+    end.
 
 multi_gpu_merge_dedup_and_roles_test() ->
     %% Mirrors live NVIDIA L4 (DRM + proc_nvidia + PCI Phase 2), AMD dGPU (DRM + KFD),
@@ -2002,6 +2065,420 @@ rtx5090_regression_and_pci_formatting_test() ->
     verify_exhaustive_3hop_pci_formatting([2500, 8000, 16000, 32000], [4, 8, 16]),
     verify_exhaustive_3hop_pci_formatting([2500, 8000, 32000, 64000], [4, 8, 16]).
 
+nvml_enrichment_merge_and_policy_test() ->
+    NeverCalled = fun(_Slots) -> error(should_not_dlopen) end,
+
+    %% 1. Non-Linux host: zero NVML queries, zero warnings, complete untouched.
+    MacSnap = silico_gpu:normalize_raw(#{
+        os => macos, arch => aarch64,
+        raw_devices => [#{id => <<"IOService:/sgx">>, name => <<"sgx">>, vendor => <<"Apple">>, family => <<"agx">>, bus => soc, state => ready}]
+    }, nif),
+    ?assertEqual(MacSnap, silico_gpu_nvml:enrich(MacSnap, true, NeverCalled)),
+
+    %% 2. Linux host with 0 eligible NVIDIA candidates (amdgpu, nouveau, vfio, unbound, offline): zero queries, zero warnings.
+    NoCandSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"renderD128">>, bus => pci, driver => <<"amdgpu">>, state => ready,
+              pci => #{slot => <<"0000:01:00.0">>, vendor_id => 16#1002, device_id => 16#744c}},
+            #{id => <<"/sys/devices/pci0000:00/0000:02:00.0">>, name => <<"renderD129">>, bus => pci, driver => <<"nouveau">>, state => ready,
+              pci => #{slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2b85}},
+            #{id => <<"/sys/devices/pci0000:00/0000:03:00.0">>, name => <<"0000:03:00.0">>, bus => pci, driver => <<"vfio-pci">>, state => passthrough,
+              pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#10de, device_id => 16#2b85}},
+            #{id => <<"/sys/devices/pci0000:00/0000:04:00.0">>, name => <<"nvidia1">>, bus => pci, driver => <<"nvidia">>, state => offline,
+              pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#10de, device_id => 16#2b85}},
+            #{id => <<"/sys/devices/pci0000:00/0000:05:00.0">>, name => <<"0000:05:00.0">>, bus => pci, state => unbound,
+              pci => #{slot => <<"0000:05:00.0">>, vendor_id => 16#10de, device_id => 16#2b85}}
+        ]
+    }, nif),
+    ?assertEqual(NoCandSnap, silico_gpu_nvml:enrich(NoCandSnap, true, NeverCalled)),
+
+    %% 3. Helper formatting checks.
+    ?assertEqual(<<"13.3">>, silico_gpu_nvml:format_cuda_driver_version(13030)),
+    ?assertEqual(<<"12.0">>, silico_gpu_nvml:format_cuda_driver_version(12000)),
+    ?assertEqual(undefined, silico_gpu_nvml:format_cuda_driver_version(0)),
+    ?assertEqual(<<"blackwell">>, silico_gpu_nvml:architecture_name(10)),
+    ?assertEqual(<<"rubin">>, silico_gpu_nvml:architecture_name(13)),
+    ?assertEqual(<<"hopper">>, silico_gpu_nvml:architecture_name(9)),
+    ?assertEqual(<<"kepler">>, silico_gpu_nvml:architecture_name(2)),
+    ?assertEqual(undefined, silico_gpu_nvml:architecture_name(99)),
+
+    %% 4. Eligible RTX 5090 + NIF unavailable -> nvml_unavailable:nif_not_loaded, complete=false.
+    Base5090Snap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:00:02.4/0000:06:00.0">>,
+            name => <<"nvidia0">>, vendor => <<"NVIDIA">>, family => <<"nvidia">>,
+            model => <<"NVIDIA GeForce RTX 5090">>, bus => pci, driver => <<"nvidia">>,
+            driver_version => <<"610.57.04">>, state => ready,
+            device_path => <<"/dev/nvidia0">>, accessible => true,
+            pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85, pci_class => 16#030000},
+            details => #{<<"linux.power_runtime_status">> => <<"active">>}
+        }]
+    }, pure_erlang),
+    NoNifSnap = silico_gpu_nvml:enrich(Base5090Snap, false, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, NoNifSnap))),
+    ?assertEqual([<<"nvml_unavailable:nif_not_loaded">>], maps:get(warnings, maps:get(probe, NoNifSnap))),
+
+    %% 5. Active + accessible RTX 5090 enrichment unlocks vram_bytes & gpu.dedicated_vram_bytes,
+    %%    keeps compute_units undefined while storing nvml.gpu_cores.
+    Fake5090Query = fun([<<"0000:06:00.0">>]) ->
+        {ok, #{
+            cuda_driver_version => 13030,
+            warnings => [],
+            devices => #{
+                <<"0000:06:00.0">> => #{
+                    vram_total_bytes => 34190917632,
+                    cc_major => 12,
+                    cc_minor => 0,
+                    arch_enum => 10,
+                    gpu_cores => 21760,
+                    max_clock_sm_mhz => 3150,
+                    max_clock_mem_mhz => 14001,
+                    pcie_device_max_gen => 5,
+                    pcie_system_max_gen => 4,
+                    pcie_system_max_width => 16,
+                    power_limit_default_mw => 600000,
+                    power_limit_enforced_mw => 400000,
+                    ecc_mode => 0
+                }
+            }
+        }}
+    end,
+    Enriched5090Snap = silico_gpu_nvml:enrich(Base5090Snap, true, Fake5090Query),
+    ?assertEqual(true, maps:get(complete, maps:get(probe, Enriched5090Snap))),
+    ?assertEqual([], maps:get(warnings, maps:get(probe, Enriched5090Snap))),
+    #{devices := [Dev5090]} = Enriched5090Snap,
+    ?assertEqual(<<"sm_120">>, maps:get(architecture, Dev5090)),
+    ?assertEqual(34190917632, maps:get(vram_bytes, Dev5090)),
+    ?assertEqual(3150000, maps:get(max_freq_khz, Dev5090)),
+    ?assertNot(maps:is_key(compute_units, Dev5090)),
+    Det5090 = maps:get(details, Dev5090),
+    ?assertEqual(<<"blackwell">>, maps:get(<<"nvml.architecture">>, Det5090)),
+    ?assertEqual(10, maps:get(<<"nvml.architecture_enum">>, Det5090)),
+    ?assertEqual(<<"12.0">>, maps:get(<<"nvml.compute_capability">>, Det5090)),
+    ?assertEqual(<<"13.3">>, maps:get(<<"nvml.cuda_driver_version">>, Det5090)),
+    ?assertEqual(21760, maps:get(<<"nvml.gpu_cores">>, Det5090)),
+    ?assertEqual(14001, maps:get(<<"nvml.max_clock_mem_mhz">>, Det5090)),
+    ?assertEqual(5, maps:get(<<"nvml.pcie_device_max_gen">>, Det5090)),
+    ?assertEqual(4, maps:get(<<"nvml.pcie_system_max_gen">>, Det5090)),
+    ?assertEqual(16, maps:get(<<"nvml.pcie_system_max_width">>, Det5090)),
+    ?assertEqual(600000, maps:get(<<"nvml.power_limit_default_mw">>, Det5090)),
+    ?assertEqual(400000, maps:get(<<"nvml.power_limit_enforced_mw">>, Det5090)),
+    ?assertEqual(<<"disabled">>, maps:get(<<"nvml.ecc_mode">>, Det5090)),
+    ?assertNot(maps:is_key(<<"nvml.mig_mode">>, Det5090)),
+    ?assertNot(maps:is_key(<<"nvml.nvlink_max_links">>, Det5090)),
+    {ok, Caps5090} = silico_gpu:capabilities(Enriched5090Snap),
+    ?assertEqual(34190917632, maps:get(<<"gpu.dedicated_vram_bytes">>, Caps5090)),
+
+    %% 6. Multi-GPU: suspended + inaccessible skipped without querying; active H100 SXM NVLink +
+    %%    unknown arch_enum 99 + unified NVIDIA PCI iGPU (vram_bytes not set) + fill-undefined-only.
+    MultiSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{id => <<"/sys/devices/pci0000:00/0000:01:00.0">>, name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia0">>, accessible => true,
+              pci => #{slot => <<"0000:01:00.0">>, vendor_id => 16#10de, device_id => 16#2330, pci_class => 16#030200},
+              details => #{<<"linux.power_runtime_status">> => <<"active">>}},
+            #{id => <<"/sys/devices/pci0000:00/0000:02:00.0">>, name => <<"nvidia1">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia1">>, accessible => true,
+              pci => #{slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2330, pci_class => 16#030200},
+              details => #{<<"linux.power_runtime_status">> => <<"suspended">>}},
+            #{id => <<"/sys/devices/pci0000:00/0000:03:00.0">>, name => <<"nvidia2">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia2">>, accessible => false,
+              pci => #{slot => <<"0000:03:00.0">>, vendor_id => 16#10de, device_id => 16#2330, pci_class => 16#030200},
+              details => #{<<"linux.power_runtime_status">> => <<"active">>}},
+            #{id => <<"/sys/devices/pci0000:00/0000:04:00.0">>, name => <<"nvidia3">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia3">>, accessible => true,
+              architecture => <<"sm_existing">>, max_freq_khz => 2000000,
+              pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#10de, device_id => 16#2b00, pci_class => 16#030000},
+              details => #{<<"nvidia.has_devfreq">> => true}}
+        ]
+    }, nif),
+    MultiQuery = fun(Slots) ->
+        ?assertEqual([<<"0000:01:00.0">>, <<"0000:04:00.0">>], Slots),
+        {ok, #{
+            cuda_driver_version => 12080,
+            warnings => [<<"nvml_partial:0000:04:00.0">>],
+            devices => #{
+                <<"0000:01:00.0">> => #{
+                    vram_total_bytes => 85899345920,
+                    cc_major => 9, cc_minor => 0, arch_enum => 9,
+                    gpu_cores => 16896, max_clock_sm_mhz => 1980, max_clock_mem_mhz => 2619,
+                    mig_mode => 1, ecc_mode => 1,
+                    nvlink_max_links => 18, nvlink_active_links => 18
+                },
+                <<"0000:04:00.0">> => #{
+                    vram_total_bytes => 17179869184,
+                    cc_major => 11, cc_minor => 0, arch_enum => 99,
+                    max_clock_sm_mhz => 2500
+                }
+            }
+        }}
+    end,
+    MultiEnriched = silico_gpu_nvml:enrich(MultiSnap, true, MultiQuery),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, MultiEnriched))),
+    ?assertEqual([
+        <<"nvml_partial:0000:04:00.0">>,
+        <<"nvml_skipped:0000:02:00.0:suspended">>,
+        <<"nvml_skipped:0000:03:00.0:inaccessible">>
+    ], maps:get(warnings, maps:get(probe, MultiEnriched))),
+    #{devices := [H100, SuspNv, InaccNv, UnifiedNv]} = MultiEnriched,
+    ?assertEqual(<<"sm_90">>, maps:get(architecture, H100)),
+    ?assertEqual(85899345920, maps:get(vram_bytes, H100)),
+    ?assertEqual(1980000, maps:get(max_freq_khz, H100)),
+    ?assertNot(maps:is_key(compute_units, H100)),
+    H100Det = maps:get(details, H100),
+    ?assertEqual(<<"hopper">>, maps:get(<<"nvml.architecture">>, H100Det)),
+    ?assertEqual(<<"enabled">>, maps:get(<<"nvml.mig_mode">>, H100Det)),
+    ?assertEqual(<<"enabled">>, maps:get(<<"nvml.ecc_mode">>, H100Det)),
+    ?assertEqual(18, maps:get(<<"nvml.nvlink_max_links">>, H100Det)),
+    ?assertEqual(18, maps:get(<<"nvml.nvlink_active_links">>, H100Det)),
+    ?assertNot(maps:is_key(vram_bytes, SuspNv)),
+    ?assertNot(maps:is_key(vram_bytes, InaccNv)),
+    %% Unified NVIDIA iGPU: vram_bytes NOT set; existing architecture & max_freq_khz preserved; arch_enum 99 omits nvml.architecture.
+    ?assertEqual(unified, maps:get(memory_model, UnifiedNv)),
+    ?assertNot(maps:is_key(vram_bytes, UnifiedNv)),
+    ?assertEqual(<<"sm_existing">>, maps:get(architecture, UnifiedNv)),
+    ?assertEqual(2000000, maps:get(max_freq_khz, UnifiedNv)),
+    UniDet = maps:get(details, UnifiedNv),
+    ?assertEqual(99, maps:get(<<"nvml.architecture_enum">>, UniDet)),
+    ?assertNot(maps:is_key(<<"nvml.architecture">>, UniDet)),
+
+    %% 7. All-skipped candidates must NOT invoke QueryFn at all.
+    OnlySkippedSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:02:00.0">>, name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>,
+            state => ready, device_path => <<"/dev/nvidia0">>, accessible => true,
+            pci => #{slot => <<"0000:02:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+            details => #{<<"linux.power_runtime_status">> => <<"suspended">>}
+        }]
+    }, nif),
+    SkippedRes = silico_gpu_nvml:enrich(OnlySkippedSnap, true, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, SkippedRes))),
+    ?assertEqual([<<"nvml_skipped:0000:02:00.0:suspended">>], maps:get(warnings, maps:get(probe, SkippedRes))),
+
+    %% 8. Runtime PM merge safety: non-"active" status from a lower-priority source wins over "active".
+    MergedSuspSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"nvidia0">>,
+              bus => pci, driver => <<"nvidia">>, phase => 1, priority => 10, state => ready,
+              device_path => <<"/dev/nvidia0">>, accessible => true,
+              pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+              details => #{<<"linux.power_runtime_status">> => <<"active">>}},
+            #{id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"renderD128">>,
+              bus => pci, driver => <<"nvidia">>, phase => 1, priority => 20, state => ready,
+              pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+              details => #{<<"linux.power_runtime_status">> => <<"suspended">>}}
+        ]
+    }, nif),
+    #{devices := [MergedSuspDev]} = MergedSuspSnap,
+    ?assertEqual(<<"suspended">>, maps:get(<<"linux.power_runtime_status">>, maps:get(details, MergedSuspDev))),
+    MergedSuspEnriched = silico_gpu_nvml:enrich(MergedSuspSnap, true, NeverCalled),
+    ?assertEqual([<<"nvml_skipped:0000:06:00.0:suspended">>], maps:get(warnings, maps:get(probe, MergedSuspEnriched))),
+
+    %% 9. Strict BDF grammar rejects malformed and out-of-range (> 0x1f) slot names before querying NVML.
+    BadSlotSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{id => <<"/sys/devices/bad1">>, name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia0">>, accessible => true,
+              pci => #{slot => <<"deadbeef">>, vendor_id => 16#10de, device_id => 16#2b85}},
+            #{id => <<"/sys/devices/bad2">>, name => <<"nvidia1">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia1">>, accessible => true,
+              pci => #{slot => <<"0000:06:00.8">>, vendor_id => 16#10de, device_id => 16#2b85}},
+            #{id => <<"/sys/devices/bad3">>, name => <<"nvidia2">>, bus => pci, driver => <<"nvidia">>,
+              state => ready, device_path => <<"/dev/nvidia2">>, accessible => true,
+              pci => #{slot => <<"0000:06:20.0">>, vendor_id => 16#10de, device_id => 16#2b85}}
+        ]
+    }, nif),
+    ?assertEqual(BadSlotSnap, silico_gpu_nvml:enrich(BadSlotSnap, true, NeverCalled)),
+
+    %% 9b. Unresolved PCI sysfs procfs fallback ("unreadable" status) must never admit NVML.
+    UnresolvedSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"nvidia:0000:06:00.0">>, name => <<"nvidia0">>, bus => pci, driver => <<"nvidia">>,
+            state => ready, device_path => <<"/dev/nvidia0">>, accessible => true,
+            pci => #{slot => <<"0000:06:00.0">>},
+            details => #{
+                <<"linux.subsystem">> => <<"proc_nvidia">>,
+                <<"linux.power_runtime_status">> => <<"unreadable">>
+            }
+        }]
+    }, nif),
+    UnresolvedEnriched = silico_gpu_nvml:enrich(UnresolvedSnap, true, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, UnresolvedEnriched))),
+    ?assertEqual(
+        [<<"nvml_skipped:0000:06:00.0:suspended">>],
+        maps:get(warnings, maps:get(probe, UnresolvedEnriched))
+    ),
+
+    %% 9c. Merged DRM + procfs where /dev/nvidia0 is missing: /dev/dri/renderD* accessibility
+    %%     must NEVER satisfy NVML admission.
+    DrmOnlyNvidiaSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"nvidia0">>,
+              bus => pci, driver => <<"nvidia">>, phase => 1, priority => 10, state => ready,
+              pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+              details => #{<<"linux.subsystem">> => <<"proc_nvidia">>, <<"linux.power_runtime_status">> => <<"active">>}},
+            #{id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"renderD128">>,
+              bus => pci, driver => <<"nvidia">>, phase => 1, priority => 20, state => ready,
+              device_path => <<"/dev/dri/renderD128">>, accessible => true,
+              pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+              details => #{<<"linux.subsystem">> => <<"drm">>, <<"linux.power_runtime_status">> => <<"active">>}}
+        ]
+    }, nif),
+    #{devices := [DrmOnlyDev]} = DrmOnlyNvidiaSnap,
+    ?assertEqual(<<"/dev/dri/renderD128">>, maps:get(device_path, DrmOnlyDev)),
+    ?assertEqual(true, maps:get(accessible, DrmOnlyDev)),
+    DrmOnlyEnriched = silico_gpu_nvml:enrich(DrmOnlyNvidiaSnap, true, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, DrmOnlyEnriched))),
+    ?assertEqual(
+        [<<"nvml_skipped:0000:06:00.0:inaccessible">>],
+        maps:get(warnings, maps:get(probe, DrmOnlyEnriched))
+    ),
+
+    %% 10. > 64 eligible slots chunk into <= 64 batches and merge deterministically.
+    Devs70 = [
+        begin
+            Slot = iolist_to_binary(io_lib:format("0000:~2.16.0b:00.0", [Bus])),
+            #{
+                id => <<"/sys/devices/pci0000:00/", Slot/binary>>,
+                name => iolist_to_binary(io_lib:format("nvidia~B", [Bus])),
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                device_path => <<"/dev/nvidia0">>, accessible => true,
+                pci => #{slot => Slot, vendor_id => 16#10de, device_id => 16#2330, pci_class => 16#030200},
+                details => #{<<"linux.power_runtime_status">> => <<"active">>}
+            }
+        end
+        || Bus <- lists:seq(1, 70)
+    ],
+    Snap70 = silico_gpu:normalize_raw(#{os => linux, arch => x86_64, raw_devices => Devs70}, nif),
+    BatchSizesRef = make_ref(),
+    put(BatchSizesRef, []),
+    ChunkQuery = fun(Slots) ->
+        ?assert(length(Slots) =< 64),
+        put(BatchSizesRef, get(BatchSizesRef) ++ [length(Slots)]),
+        {ok, #{
+            cuda_driver_version => 13030,
+            warnings => [],
+            devices => maps:from_list([{S, #{vram_total_bytes => 85899345920, arch_enum => 13}} || S <- Slots])
+        }}
+    end,
+    Enriched70 = silico_gpu_nvml:enrich(Snap70, true, ChunkQuery),
+    ?assertEqual([64, 6], erase(BatchSizesRef)),
+    ?assertEqual(true, maps:get(complete, maps:get(probe, Enriched70))),
+    ?assertEqual([], maps:get(warnings, maps:get(probe, Enriched70))),
+    ?assert(lists:all(
+        fun(D) ->
+            maps:get(vram_bytes, D) =:= 85899345920 andalso
+                maps:get(<<"nvml.architecture">>, maps:get(details, D)) =:= <<"rubin">>
+        end,
+        maps:get(devices, Enriched70)
+    )),
+
+    %% 10b. Mid-chunk busy across 130 slots (3 chunks: 64, 64, 2): chunk 1 succeeds, chunk 2 returns
+    %%      nvml_unavailable:busy -> chunk 3 is skipped (only 2 calls), first 64 retain enrichment,
+    %%      remaining 66 stay un-enriched, complete=false.
+    Devs130 = [
+        begin
+            Slot = iolist_to_binary(io_lib:format("0000:~2.16.0b:00.0", [Bus])),
+            #{
+                id => <<"/sys/devices/pci0000:00/", Slot/binary>>,
+                name => iolist_to_binary(io_lib:format("nvidia~B", [Bus])),
+                bus => pci, driver => <<"nvidia">>, state => ready,
+                device_path => <<"/dev/nvidia0">>, accessible => true,
+                pci => #{slot => Slot, vendor_id => 16#10de, device_id => 16#2330, pci_class => 16#030200},
+                details => #{<<"linux.power_runtime_status">> => <<"active">>}
+            }
+        end
+        || Bus <- lists:seq(1, 130)
+    ],
+    Snap130 = silico_gpu:normalize_raw(#{os => linux, arch => x86_64, raw_devices => Devs130}, nif),
+    BusyCallRef = make_ref(),
+    put(BusyCallRef, 0),
+    MidBusyQuery = fun(Slots) ->
+        N = get(BusyCallRef) + 1,
+        put(BusyCallRef, N),
+        case N of
+            1 ->
+                ?assertEqual(64, length(Slots)),
+                {ok, #{
+                    cuda_driver_version => 13030,
+                    warnings => [],
+                    devices => maps:from_list([{S, #{vram_total_bytes => 85899345920}} || S <- Slots])
+                }};
+            2 ->
+                ?assertEqual(64, length(Slots)),
+                {ok, #{devices => #{}, warnings => [<<"nvml_unavailable:busy">>]}}
+        end
+    end,
+    MidBusyEnriched = silico_gpu_nvml:enrich(Snap130, true, MidBusyQuery),
+    ?assertEqual(2, erase(BusyCallRef)),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, MidBusyEnriched))),
+    ?assertEqual([<<"nvml_unavailable:busy">>], maps:get(warnings, maps:get(probe, MidBusyEnriched))),
+    EnrichedCount = length([D || D <- maps:get(devices, MidBusyEnriched), maps:get(vram_bytes, D, undefined) =:= 85899345920]),
+    UntouchedCount = length([D || D <- maps:get(devices, MidBusyEnriched), not maps:is_key(vram_bytes, D)]),
+    ?assertEqual(64, EnrichedCount),
+    ?assertEqual(66, UntouchedCount),
+
+    %% 11. Duplicate PCI slot sibling isolation: skipped sibling never inherits active sibling's NVML fields.
+    DupSlotSnap = #{
+        vsn => 1,
+        probe => #{method => nif, complete => true, warnings => []},
+        host => #{os => linux, arch => x86_64},
+        devices => [
+            #{id => <<"/sys/dev/a">>, name => <<"nvidia0">>, family => <<"nvidia">>, driver => <<"nvidia">>,
+              bus => pci, state => ready, memory_model => dedicated,
+              device_path => <<"/dev/nvidia0">>, accessible => true,
+              pci => #{slot => <<"0000:01:00.0">>},
+              details => #{<<"linux.power_runtime_status">> => <<"active">>}},
+            #{id => <<"/sys/dev/b">>, name => <<"nvidia1">>, family => <<"nvidia">>, driver => <<"nvidia">>,
+              bus => pci, state => ready, memory_model => dedicated,
+              device_path => <<"/dev/nvidia1">>, accessible => false,
+              pci => #{slot => <<"0000:01:00.0">>},
+              details => #{<<"linux.power_runtime_status">> => <<"active">>}}
+        ]
+    },
+    DupEnriched = silico_gpu_nvml:enrich(DupSlotSnap, true, fun([<<"0000:01:00.0">>]) ->
+        {ok, #{warnings => [], devices => #{<<"0000:01:00.0">> => #{vram_total_bytes => 34190917632}}}}
+    end),
+    #{devices := [DupActive, DupSkipped]} = DupEnriched,
+    ?assertEqual(34190917632, maps:get(vram_bytes, DupActive)),
+    ?assertNot(maps:is_key(vram_bytes, DupSkipped)),
+    ?assertEqual([<<"nvml_skipped:0000:01:00.0:inaccessible">>], maps:get(warnings, maps:get(probe, DupEnriched))),
+
+    %% 12. QueryFn error fallback, missing slot in DevMap, pre-existing vram_bytes preservation, and NVLink > 64.
+    ErrSnap = silico_gpu_nvml:enrich(Base5090Snap, true, fun(_) -> {error, boom} end),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, ErrSnap))),
+    ?assertEqual([<<"nvml_unavailable:query_failed">>], maps:get(warnings, maps:get(probe, ErrSnap))),
+
+    MissingSlotSnap = silico_gpu_nvml:enrich(Base5090Snap, true, fun(_) -> {ok, #{devices => #{}, warnings => []}} end),
+    ?assertEqual(Base5090Snap, MissingSlotSnap),
+
+    PreVramSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:06:00.0">>, name => <<"nvidia0">>,
+            vendor => <<"NVIDIA">>, family => <<"nvidia">>, bus => pci, driver => <<"nvidia">>,
+            state => ready, device_path => <<"/dev/nvidia0">>, accessible => true,
+            vram_bytes => 123456789,
+            pci => #{slot => <<"0000:06:00.0">>, vendor_id => 16#10de, device_id => 16#2b85},
+            details => #{<<"linux.power_runtime_status">> => <<"active">>}
+        }]
+    }, nif),
+    PreVramEnriched = silico_gpu_nvml:enrich(PreVramSnap, true, fun([<<"0000:06:00.0">>]) ->
+        {ok, #{warnings => [], devices => #{<<"0000:06:00.0">> => #{vram_total_bytes => 999999999, nvlink_max_links => 72}}}}
+    end),
+    #{devices := [PreVramDev]} = PreVramEnriched,
+    ?assertEqual(123456789, maps:get(vram_bytes, PreVramDev)),
+    ?assertEqual(72, maps:get(<<"nvml.nvlink_max_links">>, maps:get(details, PreVramDev))),
+    ?assertNot(maps:is_key(<<"nvml.nvlink_active_links">>, maps:get(details, PreVramDev))).
+
 build_bridge_chain(Root, Count) ->
     HostBus = filename:join(Root, "pci0000:00"),
     {_, Dir32, Dir33} = lists:foldl(
@@ -2036,6 +2513,19 @@ build_bridge_chain(Root, Count) ->
         lists:seq(1, Count)
     ),
     {Dir32, Dir33}.
+
+has_linux_nvidia_pci_candidate(#{host := #{os := linux}, devices := Devs}) ->
+    lists:any(
+        fun(D) ->
+            maps:get(family, D, undefined) =:= <<"nvidia">> andalso
+                maps:get(driver, D, undefined) =:= <<"nvidia">> andalso
+                maps:get(bus, D, unknown) =:= pci andalso
+                maps:get(state, D, unknown) =:= ready
+        end,
+        Devs
+    );
+has_linux_nvidia_pci_candidate(_) ->
+    false.
 
 assert_pci_live_key_presence(#{pci := Pci1}, #{pci := Pci2}) when is_map(Pci1), is_map(Pci2) ->
     ?assertEqual(maps:is_key(current_link_speed_mts, Pci1), maps:is_key(current_link_speed_mts, Pci2)),

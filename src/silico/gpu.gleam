@@ -9,6 +9,26 @@ import silico/gpu/types.{
   type Snapshot, Auto,
 }
 
+/// Opaque builder for live probe options (`method` and opt-in Linux `nvml`).
+pub opaque type ProbeOptions {
+  ProbeOptions(method: ProbeMethod, nvml: Bool)
+}
+
+/// Returns default live probe options (`method = Auto`, `nvml = False`).
+pub fn options() -> ProbeOptions {
+  ProbeOptions(method: Auto, nvml: False)
+}
+
+/// Sets the probe method on `ProbeOptions`.
+pub fn with_method(opts: ProbeOptions, method: ProbeMethod) -> ProbeOptions {
+  ProbeOptions(..opts, method: method)
+}
+
+/// Enables or disables opt-in read-only NVML enrichment on Linux (`False` by default).
+pub fn with_nvml(opts: ProbeOptions, enabled: Bool) -> ProbeOptions {
+  ProbeOptions(..opts, nvml: enabled)
+}
+
 /// Returns `True` when the optional C11 NIF is loaded and enabled in the current BEAM node.
 @external(erlang, "silico_gpu_gleam_ffi", "nif_loaded")
 pub fn nif_loaded() -> Bool
@@ -22,6 +42,17 @@ pub fn probe() -> Result(Snapshot, ProbeError) {
 @external(erlang, "silico_gpu_gleam_ffi", "probe")
 pub fn probe_with(method: ProbeMethod) -> Result(Snapshot, ProbeError)
 
+/// Performs a live read-only probe using explicit `ProbeOptions`.
+pub fn probe_with_options(opts: ProbeOptions) -> Result(Snapshot, ProbeError) {
+  probe_with_options_ffi(opts.method, opts.nvml)
+}
+
+@external(erlang, "silico_gpu_gleam_ffi", "probe_with_options")
+fn probe_with_options_ffi(
+  method: ProbeMethod,
+  nvml: Bool,
+) -> Result(Snapshot, ProbeError)
+
 /// Returns the detected GPU devices using `Auto`.
 pub fn devices() -> Result(List(Device), ProbeError) {
   devices_with(Auto)
@@ -30,6 +61,16 @@ pub fn devices() -> Result(List(Device), ProbeError) {
 /// Returns the detected GPU devices using an explicit method.
 pub fn devices_with(method: ProbeMethod) -> Result(List(Device), ProbeError) {
   case probe_with(method) {
+    Ok(snap) -> Ok(snap.devices)
+    Error(err) -> Error(err)
+  }
+}
+
+/// Returns the detected GPU devices using explicit `ProbeOptions`.
+pub fn devices_with_options(
+  opts: ProbeOptions,
+) -> Result(List(Device), ProbeError) {
+  case probe_with_options(opts) {
     Ok(snap) -> Ok(snap.devices)
     Error(err) -> Error(err)
   }
@@ -46,6 +87,19 @@ pub fn capabilities_with(
   method: ProbeMethod,
 ) -> Result(List(#(String, CapabilityValue)), ProbeError)
 
+/// Returns the open namespaced `gpu.*` capability vector using explicit `ProbeOptions`.
+pub fn capabilities_with_options(
+  opts: ProbeOptions,
+) -> Result(List(#(String, CapabilityValue)), ProbeError) {
+  capabilities_with_options_ffi(opts.method, opts.nvml)
+}
+
+@external(erlang, "silico_gpu_gleam_ffi", "capabilities_with_options")
+fn capabilities_with_options_ffi(
+  method: ProbeMethod,
+  nvml: Bool,
+) -> Result(List(#(String, CapabilityValue)), ProbeError)
+
 /// Formats detected GPU devices as a human-readable multi-line summary using `Auto`.
 pub fn format_devices() -> Result(String, ProbeError) {
   format_devices_with(Auto)
@@ -54,3 +108,16 @@ pub fn format_devices() -> Result(String, ProbeError) {
 /// Formats detected GPU devices using an explicit method.
 @external(erlang, "silico_gpu_gleam_ffi", "format_devices")
 pub fn format_devices_with(method: ProbeMethod) -> Result(String, ProbeError)
+
+/// Formats detected GPU devices using explicit `ProbeOptions`.
+pub fn format_devices_with_options(
+  opts: ProbeOptions,
+) -> Result(String, ProbeError) {
+  format_devices_with_options_ffi(opts.method, opts.nvml)
+}
+
+@external(erlang, "silico_gpu_gleam_ffi", "format_devices_with_options")
+fn format_devices_with_options_ffi(
+  method: ProbeMethod,
+  nvml: Bool,
+) -> Result(String, ProbeError)

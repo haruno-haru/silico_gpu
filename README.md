@@ -89,6 +89,7 @@ end
 IO.puts(summary)
 
 {:ok, snap} = Silico.GPU.probe()                        # always probes live (not cached internally)
+{:ok, nvml_snap} = Silico.GPU.probe(nvml: true)         # opt-in read-only Linux NVML enrichment (requires NIF)
 {:ok, devs} = Silico.GPU.devices(snap)                  # reuses snap; devices/0 or devices(opts) probes live
 {:ok, caps} = Silico.GPU.capabilities(snap)             # merges cleanly with Silico.CPU and Silico.NPU
 json = Jason.encode!(snap)                              # also supports Elixir 1.18+ JSON.encode!/1
@@ -106,6 +107,7 @@ json = Jason.encode!(snap)                              # also supports Elixir 1
 io:format("~ts~n", [Summary]),
 
 {ok, Snap} = silico_gpu:probe(),                        %% always probes live (not cached internally)
+{ok, NvmlSnap} = silico_gpu:probe(#{nvml => true}),     %% opt-in read-only Linux NVML enrichment (requires NIF)
 {ok, Devs} = silico_gpu:devices(Snap),                  %% reuses Snap; devices/0 or devices(Opts) probes live
 {ok, Caps} = silico_gpu:capabilities(Snap),
 Json       = iolist_to_binary(json:encode(Snap)).       %% OTP 27+ stdlib json
@@ -129,7 +131,9 @@ pub fn inspect() {
   let devs = snap.devices                               // reuse snap directly; gpu.devices() probes live
   let assert Ok(caps) = gpu.capabilities()              // probes live
   let assert Ok(pure) = gpu.probe_with(PureErlang)
-  #(summary, snap, devs, caps, pure)
+  let opts = gpu.options() |> gpu.with_nvml(True)
+  let nvml_res = gpu.probe_with_options(opts)
+  #(summary, snap, devs, caps, pure, nvml_res)
 }
 ```
 
@@ -143,13 +147,20 @@ pub fn inspect() {
   - `memory_model` and `vram_bytes`: distinguishes `:dedicated` VRAM from `:unified` SoC/APU memory; `vram_bytes` is populated only when the OS directly reports dedicated VRAM (never inferred from PCI BAR apertures and always `nil` for `:unified` GPUs).
 - **Hardware geometry & runtime permissions**: OS-reported `compute_units`, clock ranges (`min_freq_khz`, `max_freq_khz`, `cur_freq_khz`), `pci` attachment and link geometry (including limiting upstream PCIe link details `pci.upstream_max_link_speed_mts` and `pci.upstream_max_link_width` on Linux, pairing opposite ends of each physical upstream switch link across odd-hop chains and selecting by effective PCIe payload bandwidth across non-removable upstream bridges, plus `pci.direct_partner_max_link_speed_mts` and `pci.direct_partner_max_link_width` when a higher-hop switch link is the bottleneck), `numa_node`, `iommu_groups`, `driver` / `driver_version`, `state` (`:ready`, `:passthrough`, `:unbound`, `:offline`, `:unknown`), `device_path`, and read-only `accessible` checks.
 - **Formatted link summaries (`format_devices`)**: prints negotiated PCIe link speed and width (`@<speed>GT/s x<width>`) with compact parenthetical hints only when dimensions differ: `(max ...)` when the effective direct-link ceiling exceeds the negotiated link (operating below its advertised ceiling), `(path ...)` when a higher-hop upstream switch link bottlenecks the negotiated link or direct-link ceiling (short form when the other dimension matches both negotiated and max, e.g. `@32.0GT/s x16 (path x8)`, or full form when dimensions differ, e.g. `@2.5GT/s x4 (max 32.0GT/s, path 8.0GT/s x8, card x16)`), and `(card ...)` when the card's native maximum exceeds the negotiated/effective direct link (e.g. `@2.5GT/s x16 (max 16.0GT/s, card 32.0GT/s)`).
-- **Open `details` & composable `capabilities`**: source-prefixed raw OS attributes (`drm.*`, `amdgpu.*`, `kfd.*`, `nvidia.*`, `pci.*`, `xe.*`, `mali.*`, `iokit.*`, `pmgr.*`, `dt.*`, `acpi.*`, `linux.*`) with closed JSON-safe value types, plus `"gpu.*"` capabilities (`gpu.count`, `gpu.ready_count`, `gpu.accessible_count`, `gpu.vendors`, `gpu.families`, `gpu.kinds`, `gpu.buses`, `gpu.roles`, `gpu.drivers`, `gpu.has_unified_memory`, `gpu.has_dedicated_vram`, optional `gpu.dedicated_vram_bytes`, `gpu.probe_complete`) designed to merge cleanly with `silico_cpu` and `silico_npu`.
+- **Open `details` & composable `capabilities`**: source-prefixed raw OS attributes (`drm.*`, `amdgpu.*`, `kfd.*`, `nvidia.*`, `nvml.*`, `pci.*`, `xe.*`, `mali.*`, `iokit.*`, `pmgr.*`, `dt.*`, `acpi.*`, `linux.*`) with closed JSON-safe value types, plus `"gpu.*"` capabilities (`gpu.count`, `gpu.ready_count`, `gpu.accessible_count`, `gpu.vendors`, `gpu.families`, `gpu.kinds`, `gpu.buses`, `gpu.roles`, `gpu.drivers`, `gpu.has_unified_memory`, `gpu.has_dedicated_vram`, optional `gpu.dedicated_vram_bytes`, `gpu.probe_complete`) designed to merge cleanly with `silico_cpu` and `silico_npu`.
 
-## Live Probing, Zero-Wake, and Read-Only Scope
+## Live Probing, Zero-Wake, and Opt-In NVML
 
 - **Always live (no internal caching)**: eGPUs, VFIO bindings, container device cgroups, permissions, and DVFS frequencies can change at runtime. `silico_gpu` never caches snapshots internally; store and pass a `Snapshot` into `devices/1`, `capabilities/1`, or `format_devices/1` to reuse it without re-probing.
-- **Strictly read-only and zero-wake**: never `open()`s `/dev/*` device nodes, never initializes OpenGL, Vulkan, CUDA, ROCm, or Metal contexts, never loads vendor shared libraries (`libnvidia-ml.so.1` / `Metal.framework`) by default, and gates Linux PCIe link reads, upstream bridge walks, and `devfreq`/KGSL clock reads (across both PCI and SoC probes) on `power/runtime_status` (allowing wake-capable reads only when `"active"` or genuinely absent via `ENOENT` on kernels without `CONFIG_PM`; only recognized Linux `pm_runtime_status` ASCII values are emitted verbatim, while `ENOTDIR`, read errors, empty/unknown/malformed/non-UTF-8/NUL/truncated values, and unresolved PCI sysfs fallbacks emit `linux.power_runtime_status = "unreadable"` and fail closed so runtime-suspended `D3cold` GPUs are not woken). Because Linux sysfs has no atomic check-and-read primitive, a brief TOCTOU window remains if a device transitions into runtime suspend immediately after `power/runtime_status` is sampled.
-- **Privacy-preserving**: explicitly strips per-device hardware serials and NVIDIA `GPU UUID` strings.
+- **Default zero-wake guarantee (`nvml: false`)**: never `open()`s `/dev/*` device nodes, never initializes OpenGL, Vulkan, CUDA, ROCm, or Metal contexts, never loads vendor shared libraries (`libnvidia-ml.so.1` / `Metal.framework`), and gates Linux PCIe link reads, upstream bridge walks, and `devfreq`/KGSL clock reads (across both PCI and SoC probes) on `power/runtime_status` (allowing wake-capable reads only when `"active"` or genuinely absent via `ENOENT` on kernels without `CONFIG_PM`; only recognized Linux `pm_runtime_status` ASCII values are emitted verbatim, while `ENOTDIR`, read errors, empty/unknown/malformed/non-UTF-8/NUL/truncated values, and unresolved PCI sysfs fallbacks emit `linux.power_runtime_status = "unreadable"` and fail closed so runtime-suspended `D3cold` GPUs are not woken). Because Linux sysfs has no atomic check-and-read primitive, a brief TOCTOU window remains if a device transitions into runtime suspend immediately after `power/runtime_status` is sampled.
+- **Opt-in read-only Linux NVML (`nvml: true`)**:
+  - Disabled by default (`nvml: false`) and boolean-only (arbitrary library paths are rejected). Requires the C11 NIF (`method: :pure_erlang, nvml: true` returns `{:error, :nvml_requires_nif}`).
+  - Base `sysfs`/`procfs` discovery remains the sole enumeration authority; `libnvidia-ml.so.1` is lazily `dlopen`ed only when at least one eligible Linux PCI GPU bound to the `nvidia` driver is present (`linux.power_runtime_status` is `"active"` or genuinely absent via `ENOENT` on kernels without `CONFIG_PM`, and confirmed accessible `/dev/nvidiaN` + `/dev/nvidiactl` character device nodes; DRM `/dev/dri/renderD*` access or plain files/directories do not admit NVML).
+  - Because `libnvidia-ml.so.1` itself opens `/dev/nvidia*` and initializes NVML, enabling `nvml: true` may wake target/active NVIDIA GPUs and query driver state. Non-`"active"`/`"unreadable"` NVIDIA GPUs are skipped (`nvml_skipped:<slot>:suspended`) and GPUs without accessible `/dev/nvidiaN` + `/dev/nvidiactl` nodes are skipped (`nvml_skipped:<slot>:inaccessible`) without querying.
+  - Uses non-blocking session admission on dirty I/O schedulers (shared across NIF hot upgrades): only one NVML session runs at a time, and contending callers return `"nvml_unavailable:busy"` immediately without blocking on the session mutex (while the single admitted caller executes synchronous driver calls). Large multi-GPU hosts (`> 64` eligible slots) are queried sequentially in batches of at most 64 slots; if a later chunk encounters `"nvml_unavailable:busy"` (or another `"nvml_unavailable:*"` error), earlier chunks' enrichment is retained, remaining chunks are skipped, `probe.complete` is set to `false`, and the warning is recorded.
+  - Populates missing top-level `architecture` (`sm_XY`), dedicated `vram_bytes` (unlocking `gpu.dedicated_vram_bytes`; never set on unified GPUs), and `max_freq_khz`, keeps `compute_units` unset for NVIDIA, and records read-only non-PII `nvml.*` detail keys (`nvml.architecture`, `nvml.architecture_enum`, `nvml.compute_capability`, `nvml.cuda_driver_version`, `nvml.gpu_cores`, `nvml.max_clock_mem_mhz`, `nvml.pcie_device_max_gen`, `nvml.pcie_system_max_gen`, `nvml.pcie_system_max_width`, `nvml.power_limit_default_mw`, `nvml.power_limit_enforced_mw`, `nvml.mig_mode`, `nvml.ecc_mode`, `nvml.nvlink_max_links`, `nvml.nvlink_active_links`).
+  - Any skipped GPU or NVML load/init/query/shutdown issue sets `probe.complete` to `false` and appends sanitized warnings (`nvml_unavailable:*`, `nvml_init_failed:*`, `nvml_shutdown_failed:*`, `nvml_device_failed:<slot>:<rc>`, `nvml_partial:<slot|cuda_driver>`, `nvml_skipped:<slot>:{suspended,inaccessible}`).
+- **Privacy-preserving**: explicitly strips per-device hardware serials and NVIDIA `GPU UUID` strings (both in `/proc/driver/nvidia` and NVML queries).
 - **Strict GPU boundary**: excludes display-only KMS controllers, BMC/2D framebuffers (`simpledrm`, `ast`, `mgag200`, `bochs-drm`, `linlondp`, `rockchip-drm`, `vc4` without render node), and software rasterizers (`llvmpipe`, `lavapipe`).
 
 ## Probe Methods and Disabling the NIF

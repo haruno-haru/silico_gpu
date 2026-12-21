@@ -22,6 +22,12 @@
 #include <IOKit/IOKitLib.h>
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__LP64__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#define SILICO_GPU_HAS_NVML 1
+#endif
 
 /* ---------------- Term Helpers ---------------- */
 
@@ -95,6 +101,34 @@ static void add_kernel_release(ErlNifEnv *env, ERL_NIF_TERM *root, char *rel_out
             }
         }
     }
+}
+
+static int is_ascii_hex_span(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Matches PCI BDF hex{4,8} ":" hex{2} ":" [01]hex "." [0-7] (device 0x00..0x1f). */
+static int is_pci_bdf_name(const char *name) {
+    if (!name) return 0;
+    const char *c1 = strchr(name, ':');
+    if (!c1) return 0;
+    size_t dom_len = (size_t)(c1 - name);
+    if (dom_len < 4 || dom_len > 8 || !is_ascii_hex_span(name, dom_len)) return 0;
+    const char *bus = c1 + 1;
+    if (strlen(bus) != 7) return 0;
+    if (!is_ascii_hex_span(bus, 2)) return 0;
+    if (bus[2] != ':') return 0;
+    if (bus[3] != '0' && bus[3] != '1') return 0;
+    if (!is_ascii_hex_span(bus + 4, 1)) return 0;
+    if (bus[5] != '.') return 0;
+    if (bus[6] < '0' || bus[6] > '7') return 0;
+    return 1;
 }
 
 /* ---------------- macOS Probe (Pure IOKit, Zero Metal Wake) ---------------- */
@@ -1102,34 +1136,6 @@ static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, int rt_safe, 
 
 static int is_valid_pci_link_width(uint64_t w) {
     return w == 1 || w == 2 || w == 4 || w == 8 || w == 12 || w == 16 || w == 32;
-}
-
-static int is_ascii_hex_span(const char *s, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-/* Matches PCI BDF hex{4,8} ":" hex{2} ":" [01]hex "." [0-7] (device 0x00..0x1f). */
-static int is_pci_bdf_name(const char *name) {
-    if (!name) return 0;
-    const char *c1 = strchr(name, ':');
-    if (!c1) return 0;
-    size_t dom_len = (size_t)(c1 - name);
-    if (dom_len < 4 || dom_len > 8 || !is_ascii_hex_span(name, dom_len)) return 0;
-    const char *bus = c1 + 1;
-    if (strlen(bus) != 7) return 0;
-    if (!is_ascii_hex_span(bus, 2)) return 0;
-    if (bus[2] != ':') return 0;
-    if (bus[3] != '0' && bus[3] != '1') return 0;
-    if (!is_ascii_hex_span(bus + 4, 1)) return 0;
-    if (bus[5] != '.') return 0;
-    if (bus[6] < '0' || bus[6] > '7') return 0;
-    return 1;
 }
 
 /* Matches PCI host bus root "pci" hex{4,8} ":" hex{2}. */
@@ -2839,6 +2845,720 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
 
 #endif /* __linux__ */
 
+/* ---------------- Opt-In Read-Only Linux NVML C11 ABI Enrichment ---------------- */
+
+#define NVML_MAX_SLOTS 64u
+#define NVML_MAX_SLOT_LEN 31u
+#define NVML_MAX_NVLINK_QUERY 64ULL
+
+#if defined(SILICO_GPU_HAS_NVML)
+
+typedef struct nvmlDevice_st *nvml_dev_t;
+typedef unsigned int nvml_rc_t;
+
+_Static_assert(sizeof(nvml_rc_t) == 4, "nvml_rc_t LP64 ABI size");
+
+#define NVML_RC_SUCCESS                   0u
+#define NVML_RC_UNINITIALIZED             1u
+#define NVML_RC_INVALID_ARGUMENT          2u
+#define NVML_RC_NOT_SUPPORTED             3u
+#define NVML_RC_NO_PERMISSION             4u
+#define NVML_RC_ALREADY_INITIALIZED       5u
+#define NVML_RC_NOT_FOUND                 6u
+#define NVML_RC_INSUFFICIENT_SIZE         7u
+#define NVML_RC_INSUFFICIENT_POWER        8u
+#define NVML_RC_DRIVER_NOT_LOADED         9u
+#define NVML_RC_TIMEOUT                   10u
+#define NVML_RC_IRQ_ISSUE                 11u
+#define NVML_RC_LIBRARY_NOT_FOUND         12u
+#define NVML_RC_FUNCTION_NOT_FOUND        13u
+#define NVML_RC_CORRUPTED_INFOROM         14u
+#define NVML_RC_GPU_IS_LOST               15u
+#define NVML_RC_RESET_REQUIRED            16u
+#define NVML_RC_OPERATING_SYSTEM          17u
+#define NVML_RC_LIB_RM_VERSION_MISMATCH   18u
+#define NVML_RC_IN_USE                    19u
+#define NVML_RC_MEMORY                    20u
+#define NVML_RC_NO_DATA                   21u
+#define NVML_RC_VGPU_ECC_NOT_SUPPORTED    22u
+#define NVML_RC_INSUFFICIENT_RESOURCES    23u
+#define NVML_RC_FREQ_NOT_SUPPORTED        24u
+#define NVML_RC_ARGUMENT_VERSION_MISMATCH 25u
+#define NVML_RC_DEPRECATED                26u
+#define NVML_RC_NOT_READY                 27u
+#define NVML_RC_GPU_NOT_FOUND             28u
+#define NVML_RC_INVALID_STATE             29u
+#define NVML_RC_RESET_TYPE_NOT_SUPPORTED  30u
+#define NVML_RC_UNKNOWN                   999u
+
+#define NVML_CLOCK_SM_ID                  1u
+#define NVML_CLOCK_MEM_ID                 2u
+#define NVML_FI_DEV_NVLINK_LINK_COUNT     91u
+
+#define NVML_VAL_DOUBLE                   0u
+#define NVML_VAL_UINT                     1u
+#define NVML_VAL_ULONG                    2u
+#define NVML_VAL_ULLONG                   3u
+#define NVML_VAL_SLLONG                   4u
+#define NVML_VAL_SINT                     5u
+#define NVML_VAL_USHORT                   6u
+
+typedef struct nvmlMemory_st {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+} nvml_memory_t;
+
+_Static_assert(sizeof(nvml_memory_t) == 24, "nvml_memory_t LP64 ABI size");
+_Static_assert(offsetof(nvml_memory_t, total) == 0, "nvml_memory_t.total LP64 offset");
+
+typedef struct nvmlMemory_v2_st {
+    unsigned int version;
+    unsigned long long total;
+    unsigned long long reserved;
+    unsigned long long free;
+    unsigned long long used;
+} nvml_memory_v2_t;
+
+#define NVML_MEMORY_V2_VERSION ((unsigned int)(sizeof(nvml_memory_v2_t) | (2u << 24)))
+_Static_assert(sizeof(nvml_memory_v2_t) == 40, "nvml_memory_v2_t LP64 ABI size");
+_Static_assert(offsetof(nvml_memory_v2_t, total) == 8, "nvml_memory_v2_t.total LP64 offset");
+_Static_assert(NVML_MEMORY_V2_VERSION == 0x02000028u, "nvml_memory_v2_t version tag");
+
+typedef union nvmlValue_st {
+    double dVal;
+    unsigned int uiVal;
+    unsigned long ulVal;
+    unsigned long long ullVal;
+    signed long long sllVal;
+    signed int siVal;
+    unsigned short usVal;
+} nvml_value_t;
+
+typedef struct nvmlFieldValue_st {
+    unsigned int fieldId;
+    unsigned int scopeId;
+    long long timestamp;
+    long long latencyUsec;
+    unsigned int valueType;
+    nvml_rc_t nvmlReturn;
+    nvml_value_t value;
+} nvml_field_value_t;
+
+_Static_assert(sizeof(nvml_field_value_t) == 40, "nvml_field_value_t LP64 ABI size");
+_Static_assert(offsetof(nvml_field_value_t, valueType) == 24, "nvml_field_value_t.valueType LP64 offset");
+_Static_assert(offsetof(nvml_field_value_t, nvmlReturn) == 28, "nvml_field_value_t.nvmlReturn LP64 offset");
+_Static_assert(offsetof(nvml_field_value_t, value) == 32, "nvml_field_value_t.value LP64 offset");
+
+typedef nvml_rc_t (*nvml_init_v2_fn)(void);
+typedef nvml_rc_t (*nvml_shutdown_fn)(void);
+typedef nvml_rc_t (*nvml_get_handle_by_pci_bus_id_v2_fn)(const char *pci_bus_id, nvml_dev_t *device);
+typedef nvml_rc_t (*nvml_sys_get_cuda_drv_ver_v2_fn)(int *cuda_driver_version);
+typedef nvml_rc_t (*nvml_get_memory_info_v2_fn)(nvml_dev_t device, nvml_memory_v2_t *memory);
+typedef nvml_rc_t (*nvml_get_memory_info_fn)(nvml_dev_t device, nvml_memory_t *memory);
+typedef nvml_rc_t (*nvml_get_cuda_cc_fn)(nvml_dev_t device, int *major, int *minor);
+typedef nvml_rc_t (*nvml_get_arch_fn)(nvml_dev_t device, unsigned int *arch);
+typedef nvml_rc_t (*nvml_get_num_gpu_cores_fn)(nvml_dev_t device, unsigned int *num_cores);
+typedef nvml_rc_t (*nvml_get_max_clock_info_fn)(nvml_dev_t device, unsigned int clock_type, unsigned int *clock);
+typedef nvml_rc_t (*nvml_get_uint_fn)(nvml_dev_t device, unsigned int *val);
+typedef nvml_rc_t (*nvml_get_mode_fn)(nvml_dev_t device, unsigned int *current_mode, unsigned int *pending_mode);
+typedef nvml_rc_t (*nvml_get_field_values_fn)(nvml_dev_t device, int values_count, nvml_field_value_t *values);
+typedef nvml_rc_t (*nvml_get_nvlink_state_fn)(nvml_dev_t device, unsigned int link, unsigned int *is_active);
+
+typedef struct {
+    void *handle;
+    nvml_init_v2_fn init_v2;
+    nvml_shutdown_fn shutdown;
+    nvml_get_handle_by_pci_bus_id_v2_fn get_handle_by_pci_bus_id_v2;
+    nvml_sys_get_cuda_drv_ver_v2_fn system_get_cuda_driver_version_v2;
+    nvml_get_memory_info_v2_fn get_memory_info_v2;
+    nvml_get_memory_info_fn get_memory_info;
+    nvml_get_cuda_cc_fn get_cuda_compute_capability;
+    nvml_get_arch_fn get_architecture;
+    nvml_get_num_gpu_cores_fn get_num_gpu_cores;
+    nvml_get_max_clock_info_fn get_max_clock_info;
+    nvml_get_uint_fn get_gpu_max_pcie_link_gen;
+    nvml_get_uint_fn get_max_pcie_link_gen;
+    nvml_get_uint_fn get_max_pcie_link_width;
+    nvml_get_uint_fn get_power_default_limit;
+    nvml_get_uint_fn get_enforced_power_limit;
+    nvml_get_mode_fn get_mig_mode;
+    nvml_get_mode_fn get_ecc_mode;
+    nvml_get_field_values_fn get_field_values;
+    nvml_get_nvlink_state_fn get_nvlink_state;
+} NvmlTable;
+
+#define SILICO_NVML_STATE_MAGIC   0x53474E56u /* "SGNV" */
+#define SILICO_NVML_STATE_ABI_VSN 1u
+
+/* Versioned refcounted NIF priv_data shared across hot upgrades of distinct
+ * .so images. session_mutex is acquired non-blockingly via pthread_mutex_trylock
+ * so contending callers return nvml_unavailable:busy immediately instead of
+ * blocking on the session mutex (while the single admitted caller executes
+ * synchronous driver calls on a dirty I/O scheduler). load_mutex guards only
+ * one-time lazy dlopen/dlsym resolution and NvmlTable publication. */
+typedef struct {
+    uint32_t magic;
+    uint32_t abi_vsn;
+    size_t struct_size;
+    _Atomic uint32_t refcount;
+    pthread_mutex_t load_mutex;
+    pthread_mutex_t session_mutex;
+    int loaded;
+    NvmlTable table;
+} SilicoNvmlState;
+
+static SilicoNvmlState *silico_nvml_state_create(void) {
+    SilicoNvmlState *st = (SilicoNvmlState *)calloc(1, sizeof(SilicoNvmlState));
+    if (!st) return NULL;
+    st->magic = SILICO_NVML_STATE_MAGIC;
+    st->abi_vsn = SILICO_NVML_STATE_ABI_VSN;
+    st->struct_size = sizeof(SilicoNvmlState);
+    atomic_init(&st->refcount, 1u);
+    if (pthread_mutex_init(&st->load_mutex, NULL) != 0) {
+        free(st);
+        return NULL;
+    }
+    if (pthread_mutex_init(&st->session_mutex, NULL) != 0) {
+        pthread_mutex_destroy(&st->load_mutex);
+        free(st);
+        return NULL;
+    }
+    return st;
+}
+
+static int silico_nvml_state_valid(const SilicoNvmlState *st) {
+    return st != NULL &&
+           st->magic == SILICO_NVML_STATE_MAGIC &&
+           st->abi_vsn == SILICO_NVML_STATE_ABI_VSN &&
+           st->struct_size == sizeof(SilicoNvmlState);
+}
+
+_Static_assert(sizeof(void *) == sizeof(void (*)(void)), "POSIX dlsym function pointer size");
+
+static void load_nvml_sym(void *handle, const char *name, void *dst_fn_ptr) {
+    void *sym = dlsym(handle, name);
+    memcpy(dst_fn_ptr, &sym, sizeof(sym));
+}
+
+static void format_nvml_rc_name(nvml_rc_t rc, char *buf, size_t cap) {
+    const char *name = NULL;
+    switch (rc) {
+        case NVML_RC_UNINITIALIZED: name = "uninitialized"; break;
+        case NVML_RC_INVALID_ARGUMENT: name = "invalid_argument"; break;
+        case NVML_RC_NOT_SUPPORTED: name = "not_supported"; break;
+        case NVML_RC_NO_PERMISSION: name = "no_permission"; break;
+        case NVML_RC_ALREADY_INITIALIZED: name = "already_initialized"; break;
+        case NVML_RC_NOT_FOUND: name = "not_found"; break;
+        case NVML_RC_INSUFFICIENT_SIZE: name = "insufficient_size"; break;
+        case NVML_RC_INSUFFICIENT_POWER: name = "insufficient_power"; break;
+        case NVML_RC_DRIVER_NOT_LOADED: name = "driver_not_loaded"; break;
+        case NVML_RC_TIMEOUT: name = "timeout"; break;
+        case NVML_RC_IRQ_ISSUE: name = "irq_issue"; break;
+        case NVML_RC_LIBRARY_NOT_FOUND: name = "library_not_found"; break;
+        case NVML_RC_FUNCTION_NOT_FOUND: name = "function_not_found"; break;
+        case NVML_RC_CORRUPTED_INFOROM: name = "corrupted_inforom"; break;
+        case NVML_RC_GPU_IS_LOST: name = "gpu_is_lost"; break;
+        case NVML_RC_RESET_REQUIRED: name = "reset_required"; break;
+        case NVML_RC_OPERATING_SYSTEM: name = "operating_system"; break;
+        case NVML_RC_LIB_RM_VERSION_MISMATCH: name = "lib_rm_version_mismatch"; break;
+        case NVML_RC_IN_USE: name = "in_use"; break;
+        case NVML_RC_MEMORY: name = "memory"; break;
+        case NVML_RC_NO_DATA: name = "no_data"; break;
+        case NVML_RC_VGPU_ECC_NOT_SUPPORTED: name = "vgpu_ecc_not_supported"; break;
+        case NVML_RC_INSUFFICIENT_RESOURCES: name = "insufficient_resources"; break;
+        case NVML_RC_FREQ_NOT_SUPPORTED: name = "freq_not_supported"; break;
+        case NVML_RC_ARGUMENT_VERSION_MISMATCH: name = "argument_version_mismatch"; break;
+        case NVML_RC_DEPRECATED: name = "deprecated"; break;
+        case NVML_RC_NOT_READY: name = "not_ready"; break;
+        case NVML_RC_GPU_NOT_FOUND: name = "gpu_not_found"; break;
+        case NVML_RC_INVALID_STATE: name = "invalid_state"; break;
+        case NVML_RC_RESET_TYPE_NOT_SUPPORTED: name = "reset_type_not_supported"; break;
+        case NVML_RC_UNKNOWN: name = "unknown"; break;
+        default: break;
+    }
+    if (name) {
+        snprintf(buf, cap, "%s", name);
+    } else {
+        snprintf(buf, cap, "error_%u", rc);
+    }
+}
+
+static int nvml_is_benign_unsupported(nvml_rc_t rc) {
+    return rc == NVML_RC_NOT_SUPPORTED || rc == NVML_RC_FUNCTION_NOT_FOUND;
+}
+
+static void nvml_note_err(nvml_rc_t rc, int *partial) {
+    if (rc != NVML_RC_SUCCESS && !nvml_is_benign_unsupported(rc)) {
+        *partial = 1;
+    }
+}
+
+static int nvml_field_value_to_u64(const nvml_field_value_t *fv, uint64_t *out) {
+    if (!fv || !out) return 0;
+    switch (fv->valueType) {
+        case NVML_VAL_UINT:
+            *out = (uint64_t)fv->value.uiVal;
+            return 1;
+        case NVML_VAL_ULONG:
+            *out = (uint64_t)fv->value.ulVal;
+            return 1;
+        case NVML_VAL_ULLONG:
+            *out = (uint64_t)fv->value.ullVal;
+            return 1;
+        case NVML_VAL_SLLONG:
+            if (fv->value.sllVal < 0) return 0;
+            *out = (uint64_t)fv->value.sllVal;
+            return 1;
+        case NVML_VAL_SINT:
+            if (fv->value.siVal < 0) return 0;
+            *out = (uint64_t)fv->value.siVal;
+            return 1;
+        case NVML_VAL_USHORT:
+            *out = (uint64_t)fv->value.usVal;
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int ensure_nvml_loaded(SilicoNvmlState *state, NvmlTable *out, const char **err_warning_out) {
+    pthread_mutex_lock(&state->load_mutex);
+    if (state->loaded) {
+        *out = state->table;
+        pthread_mutex_unlock(&state->load_mutex);
+        return 1;
+    }
+
+    void *h = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        pthread_mutex_unlock(&state->load_mutex);
+        *err_warning_out = "nvml_unavailable:dlopen_failed";
+        return 0;
+    }
+
+    NvmlTable tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.handle = h;
+    load_nvml_sym(h, "nvmlInit_v2", &tmp.init_v2);
+    load_nvml_sym(h, "nvmlShutdown", &tmp.shutdown);
+    load_nvml_sym(h, "nvmlDeviceGetHandleByPciBusId_v2", &tmp.get_handle_by_pci_bus_id_v2);
+
+    if (!tmp.init_v2 || !tmp.shutdown || !tmp.get_handle_by_pci_bus_id_v2) {
+        dlclose(h);
+        pthread_mutex_unlock(&state->load_mutex);
+        *err_warning_out = "nvml_unavailable:abi_mismatch";
+        return 0;
+    }
+
+    load_nvml_sym(h, "nvmlSystemGetCudaDriverVersion_v2", &tmp.system_get_cuda_driver_version_v2);
+    load_nvml_sym(h, "nvmlDeviceGetMemoryInfo_v2", &tmp.get_memory_info_v2);
+    load_nvml_sym(h, "nvmlDeviceGetMemoryInfo", &tmp.get_memory_info);
+    load_nvml_sym(h, "nvmlDeviceGetCudaComputeCapability", &tmp.get_cuda_compute_capability);
+    load_nvml_sym(h, "nvmlDeviceGetArchitecture", &tmp.get_architecture);
+    load_nvml_sym(h, "nvmlDeviceGetNumGpuCores", &tmp.get_num_gpu_cores);
+    load_nvml_sym(h, "nvmlDeviceGetMaxClockInfo", &tmp.get_max_clock_info);
+    load_nvml_sym(h, "nvmlDeviceGetGpuMaxPcieLinkGeneration", &tmp.get_gpu_max_pcie_link_gen);
+    load_nvml_sym(h, "nvmlDeviceGetMaxPcieLinkGeneration", &tmp.get_max_pcie_link_gen);
+    load_nvml_sym(h, "nvmlDeviceGetMaxPcieLinkWidth", &tmp.get_max_pcie_link_width);
+    load_nvml_sym(h, "nvmlDeviceGetPowerManagementDefaultLimit", &tmp.get_power_default_limit);
+    load_nvml_sym(h, "nvmlDeviceGetEnforcedPowerLimit", &tmp.get_enforced_power_limit);
+    load_nvml_sym(h, "nvmlDeviceGetMigMode", &tmp.get_mig_mode);
+    load_nvml_sym(h, "nvmlDeviceGetEccMode", &tmp.get_ecc_mode);
+    load_nvml_sym(h, "nvmlDeviceGetFieldValues", &tmp.get_field_values);
+    load_nvml_sym(h, "nvmlDeviceGetNvLinkState", &tmp.get_nvlink_state);
+
+#if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
+    /* Pin validated libnvidia-ml.so.1 resident with exact refcount 1 so NIF
+     * hot-upgrades never unload NVML's internal library state. */
+    void *pinned = dlopen("libnvidia-ml.so.1", RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    if (pinned) {
+        dlclose(pinned);
+    }
+#endif
+
+    state->table = tmp;
+    state->loaded = 1;
+    *out = tmp;
+    pthread_mutex_unlock(&state->load_mutex);
+    return 1;
+}
+
+static ERL_NIF_TERM query_nvml_device(
+    ErlNifEnv *env,
+    const NvmlTable *tbl,
+    nvml_dev_t dev,
+    int *partial_out
+) {
+    ERL_NIF_TERM info = enif_make_new_map(env);
+    int partial = 0;
+
+    /* Dedicated VRAM total bytes only (never free/used).
+     * Fall back to v1 only when v2 is absent or unsupported (NOT_SUPPORTED /
+     * FUNCTION_NOT_FOUND); preserve real v2 errors (e.g. NO_PERMISSION) directly. */
+    int try_mem_v1 = 0;
+    if (tbl->get_memory_info_v2) {
+        nvml_memory_v2_t m2;
+        memset(&m2, 0, sizeof(m2));
+        m2.version = NVML_MEMORY_V2_VERSION;
+        nvml_rc_t rc = tbl->get_memory_info_v2(dev, &m2);
+        if (rc == NVML_RC_SUCCESS) {
+            if (m2.total > 0) {
+                map_put(env, &info, "vram_total_bytes", enif_make_uint64(env, (uint64_t)m2.total));
+            }
+        } else if (nvml_is_benign_unsupported(rc)) {
+            try_mem_v1 = 1;
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    } else {
+        try_mem_v1 = 1;
+    }
+    if (try_mem_v1 && tbl->get_memory_info) {
+        nvml_memory_t m1;
+        memset(&m1, 0, sizeof(m1));
+        nvml_rc_t rc = tbl->get_memory_info(dev, &m1);
+        if (rc == NVML_RC_SUCCESS) {
+            if (m1.total > 0) {
+                map_put(env, &info, "vram_total_bytes", enif_make_uint64(env, (uint64_t)m1.total));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_cuda_compute_capability) {
+        int maj = 0, min = 0;
+        nvml_rc_t rc = tbl->get_cuda_compute_capability(dev, &maj, &min);
+        if (rc == NVML_RC_SUCCESS) {
+            if (maj >= 1 && min >= 0) {
+                map_put(env, &info, "cc_major", enif_make_int(env, maj));
+                map_put(env, &info, "cc_minor", enif_make_int(env, min));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_architecture) {
+        unsigned int arch = 0;
+        nvml_rc_t rc = tbl->get_architecture(dev, &arch);
+        if (rc == NVML_RC_SUCCESS) {
+            if (arch != 0xffffffffu) {
+                map_put(env, &info, "arch_enum", enif_make_uint(env, arch));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_num_gpu_cores) {
+        unsigned int cores = 0;
+        nvml_rc_t rc = tbl->get_num_gpu_cores(dev, &cores);
+        if (rc == NVML_RC_SUCCESS) {
+            if (cores > 0) {
+                map_put(env, &info, "gpu_cores", enif_make_uint(env, cores));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_max_clock_info) {
+        unsigned int sm_mhz = 0;
+        nvml_rc_t rc = tbl->get_max_clock_info(dev, NVML_CLOCK_SM_ID, &sm_mhz);
+        if (rc == NVML_RC_SUCCESS) {
+            if (sm_mhz > 0) {
+                map_put(env, &info, "max_clock_sm_mhz", enif_make_uint(env, sm_mhz));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+
+        unsigned int mem_mhz = 0;
+        rc = tbl->get_max_clock_info(dev, NVML_CLOCK_MEM_ID, &mem_mhz);
+        if (rc == NVML_RC_SUCCESS) {
+            if (mem_mhz > 0) {
+                map_put(env, &info, "max_clock_mem_mhz", enif_make_uint(env, mem_mhz));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_gpu_max_pcie_link_gen) {
+        unsigned int gen = 0;
+        nvml_rc_t rc = tbl->get_gpu_max_pcie_link_gen(dev, &gen);
+        if (rc == NVML_RC_SUCCESS) {
+            if (gen > 0) {
+                map_put(env, &info, "pcie_device_max_gen", enif_make_uint(env, gen));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_max_pcie_link_gen) {
+        unsigned int gen = 0;
+        nvml_rc_t rc = tbl->get_max_pcie_link_gen(dev, &gen);
+        if (rc == NVML_RC_SUCCESS) {
+            if (gen > 0) {
+                map_put(env, &info, "pcie_system_max_gen", enif_make_uint(env, gen));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_max_pcie_link_width) {
+        unsigned int w = 0;
+        nvml_rc_t rc = tbl->get_max_pcie_link_width(dev, &w);
+        if (rc == NVML_RC_SUCCESS) {
+            if (is_valid_pci_link_width((uint64_t)w)) {
+                map_put(env, &info, "pcie_system_max_width", enif_make_uint(env, w));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_power_default_limit) {
+        unsigned int mw = 0;
+        nvml_rc_t rc = tbl->get_power_default_limit(dev, &mw);
+        if (rc == NVML_RC_SUCCESS) {
+            if (mw > 0) {
+                map_put(env, &info, "power_limit_default_mw", enif_make_uint(env, mw));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_enforced_power_limit) {
+        unsigned int mw = 0;
+        nvml_rc_t rc = tbl->get_enforced_power_limit(dev, &mw);
+        if (rc == NVML_RC_SUCCESS) {
+            if (mw > 0) {
+                map_put(env, &info, "power_limit_enforced_mw", enif_make_uint(env, mw));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_mig_mode) {
+        unsigned int cur = 0, pend = 0;
+        nvml_rc_t rc = tbl->get_mig_mode(dev, &cur, &pend);
+        if (rc == NVML_RC_SUCCESS) {
+            if (cur == 0u || cur == 1u) {
+                map_put(env, &info, "mig_mode", enif_make_uint(env, cur));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_ecc_mode) {
+        unsigned int cur = 0, pend = 0;
+        nvml_rc_t rc = tbl->get_ecc_mode(dev, &cur, &pend);
+        if (rc == NVML_RC_SUCCESS) {
+            if (cur == 0u || cur == 1u) {
+                map_put(env, &info, "ecc_mode", enif_make_uint(env, cur));
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    if (tbl->get_field_values) {
+        nvml_field_value_t fv;
+        memset(&fv, 0, sizeof(fv));
+        fv.fieldId = NVML_FI_DEV_NVLINK_LINK_COUNT;
+        fv.scopeId = 0u;
+        nvml_rc_t rc = tbl->get_field_values(dev, 1, &fv);
+        if (rc == NVML_RC_SUCCESS) {
+            if (fv.nvmlReturn == NVML_RC_SUCCESS) {
+                uint64_t link_cnt = 0;
+                if (nvml_field_value_to_u64(&fv, &link_cnt) && link_cnt > 0) {
+                    map_put(env, &info, "nvlink_max_links", enif_make_uint64(env, link_cnt));
+                    if (link_cnt <= NVML_MAX_NVLINK_QUERY && tbl->get_nvlink_state) {
+                        unsigned int max_links = (unsigned int)link_cnt;
+                        unsigned int active_links = 0;
+                        int all_ok = 1;
+                        for (unsigned int link = 0; link < max_links; link++) {
+                            unsigned int is_active = 0;
+                            nvml_rc_t lrc = tbl->get_nvlink_state(dev, link, &is_active);
+                            if (lrc == NVML_RC_SUCCESS) {
+                                if (is_active == 1u) active_links++;
+                            } else {
+                                all_ok = 0;
+                                nvml_note_err(lrc, &partial);
+                            }
+                        }
+                        if (all_ok) {
+                            map_put(env, &info, "nvlink_active_links", enif_make_uint(env, active_links));
+                        }
+                    }
+                }
+            } else {
+                nvml_note_err(fv.nvmlReturn, &partial);
+            }
+        } else {
+            nvml_note_err(rc, &partial);
+        }
+    }
+
+    *partial_out = partial;
+    return info;
+}
+
+#endif /* SILICO_GPU_HAS_NVML */
+
+static ERL_NIF_TERM nif_nvml_query(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+
+    char slots[NVML_MAX_SLOTS][NVML_MAX_SLOT_LEN + 1];
+    ERL_NIF_TERM slot_terms[NVML_MAX_SLOTS];
+    unsigned int len = 0;
+    ERL_NIF_TERM cur = argv[0];
+    ERL_NIF_TERM head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        if (len >= NVML_MAX_SLOTS) {
+            return enif_make_badarg(env);
+        }
+        ErlNifBinary bin;
+        if (!enif_inspect_binary(env, head, &bin) ||
+            bin.size == 0 || bin.size > NVML_MAX_SLOT_LEN) {
+            return enif_make_badarg(env);
+        }
+        memcpy(slots[len], bin.data, bin.size);
+        slots[len][bin.size] = '\0';
+        if (memchr(slots[len], '\0', bin.size) != NULL ||
+            !is_pci_bdf_name(slots[len])) {
+            return enif_make_badarg(env);
+        }
+        slot_terms[len] = head;
+        len++;
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) {
+        return enif_make_badarg(env);
+    }
+
+    ERL_NIF_TERM result = enif_make_new_map(env);
+    ERL_NIF_TERM dev_map = enif_make_new_map(env);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+
+    if (len == 0) {
+        map_put(env, &result, "devices", dev_map);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+#if defined(SILICO_GPU_HAS_NVML)
+    SilicoNvmlState *state = (SilicoNvmlState *)enif_priv_data(env);
+    if (!silico_nvml_state_valid(state)) {
+        warnings = enif_make_list_cell(env, make_bin(env, "nvml_unavailable:not_initialized"), warnings);
+        map_put(env, &result, "devices", dev_map);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    if (pthread_mutex_trylock(&state->session_mutex) != 0) {
+        warnings = enif_make_list_cell(env, make_bin(env, "nvml_unavailable:busy"), warnings);
+        map_put(env, &result, "devices", dev_map);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    NvmlTable tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    const char *load_warn = NULL;
+    if (!ensure_nvml_loaded(state, &tbl, &load_warn)) {
+        pthread_mutex_unlock(&state->session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, load_warn), warnings);
+        map_put(env, &result, "devices", dev_map);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    nvml_rc_t init_rc = tbl.init_v2();
+    if (init_rc != NVML_RC_SUCCESS) {
+        pthread_mutex_unlock(&state->session_mutex);
+        char rc_name[48];
+        char wbuf[96];
+        format_nvml_rc_name(init_rc, rc_name, sizeof(rc_name));
+        snprintf(wbuf, sizeof(wbuf), "nvml_init_failed:%.47s", rc_name);
+        warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+        map_put(env, &result, "devices", dev_map);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    if (tbl.system_get_cuda_driver_version_v2) {
+        int cuda_ver = 0;
+        nvml_rc_t crc = tbl.system_get_cuda_driver_version_v2(&cuda_ver);
+        if (crc == NVML_RC_SUCCESS) {
+            if (cuda_ver > 0) {
+                map_put(env, &result, "cuda_driver_version", enif_make_int(env, cuda_ver));
+            }
+        } else if (!nvml_is_benign_unsupported(crc)) {
+            warnings = enif_make_list_cell(env, make_bin(env, "nvml_partial:cuda_driver"), warnings);
+        }
+    }
+
+    for (unsigned int i = 0; i < len; i++) {
+        nvml_dev_t dev = NULL;
+        nvml_rc_t hrc = tbl.get_handle_by_pci_bus_id_v2(slots[i], &dev);
+        if (hrc != NVML_RC_SUCCESS || !dev) {
+            char rc_name[48];
+            char wbuf[128];
+            format_nvml_rc_name(hrc == NVML_RC_SUCCESS ? NVML_RC_NOT_FOUND : hrc, rc_name, sizeof(rc_name));
+            snprintf(wbuf, sizeof(wbuf), "nvml_device_failed:%.31s:%.47s", slots[i], rc_name);
+            warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+            continue;
+        }
+        int partial = 0;
+        ERL_NIF_TERM info = query_nvml_device(env, &tbl, dev, &partial);
+        ERL_NIF_TERM next_map;
+        if (enif_make_map_put(env, dev_map, slot_terms[i], info, &next_map)) {
+            dev_map = next_map;
+        }
+        if (partial) {
+            char wbuf[96];
+            snprintf(wbuf, sizeof(wbuf), "nvml_partial:%.31s", slots[i]);
+            warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+        }
+    }
+
+    nvml_rc_t shut_rc = tbl.shutdown();
+    pthread_mutex_unlock(&state->session_mutex);
+
+    if (shut_rc != NVML_RC_SUCCESS) {
+        char rc_name[48];
+        char wbuf[96];
+        format_nvml_rc_name(shut_rc, rc_name, sizeof(rc_name));
+        snprintf(wbuf, sizeof(wbuf), "nvml_shutdown_failed:%.47s", rc_name);
+        warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+    }
+
+    map_put(env, &result, "devices", dev_map);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#else
+    (void)slots;
+    (void)slot_terms;
+#if defined(__linux__) && !defined(__ANDROID__)
+    warnings = enif_make_list_cell(env, make_bin(env, "nvml_unavailable:unsupported_arch"), warnings);
+#else
+    warnings = enif_make_list_cell(env, make_bin(env, "nvml_unavailable:unsupported_os"), warnings);
+#endif
+    map_put(env, &result, "devices", dev_map);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#endif
+}
+
 /* ---------------- NIF Entrypoints ---------------- */
 
 static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -2859,24 +3579,67 @@ static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 #endif
 }
 
+/* Allocate versioned refcounted NVML state in priv_data so hot upgrades across
+ * distinct .so images share the same session admission mutex and resolved symbol
+ * table. Validated libnvidia-ml.so.1 stays resident via RTLD_NODELETE. */
 static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     (void)env;
-    (void)priv_data;
     (void)load_info;
+#if defined(SILICO_GPU_HAS_NVML)
+    SilicoNvmlState *st = silico_nvml_state_create();
+    if (!st) return -1;
+    *priv_data = st;
+#else
+    *priv_data = NULL;
+#endif
     return 0;
 }
 
 static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
     (void)env;
-    (void)priv_data;
-    (void)old_priv_data;
     (void)load_info;
+#if defined(SILICO_GPU_HAS_NVML)
+    if (old_priv_data && *old_priv_data != NULL) {
+        SilicoNvmlState *old = (SilicoNvmlState *)(*old_priv_data);
+        if (silico_nvml_state_valid(old)) {
+            atomic_fetch_add_explicit(&old->refcount, 1u, memory_order_acq_rel);
+            *priv_data = old;
+            return 0;
+        }
+    }
+    SilicoNvmlState *st = silico_nvml_state_create();
+    if (!st) return -1;
+    *priv_data = st;
+#else
+    (void)old_priv_data;
+    *priv_data = NULL;
+#endif
     return 0;
+}
+
+static void on_unload(ErlNifEnv *env, void *priv_data) {
+    (void)env;
+#if defined(SILICO_GPU_HAS_NVML)
+    SilicoNvmlState *st = (SilicoNvmlState *)priv_data;
+    if (!silico_nvml_state_valid(st)) return;
+    if (atomic_fetch_sub_explicit(&st->refcount, 1u, memory_order_acq_rel) == 1u) {
+        if (st->table.handle != NULL) {
+            dlclose(st->table.handle);
+            st->table.handle = NULL;
+        }
+        pthread_mutex_destroy(&st->session_mutex);
+        pthread_mutex_destroy(&st->load_mutex);
+        free(st);
+    }
+#else
+    (void)priv_data;
+#endif
 }
 
 static ErlNifFunc nif_funcs[] = {
     {"is_loaded", 0, nif_is_loaded, 0},
-    {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND}
+    {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"nvml_query", 1, nif_nvml_query, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
-ERL_NIF_INIT(silico_gpu_nif, nif_funcs, on_load, NULL, on_upgrade, NULL)
+ERL_NIF_INIT(silico_gpu_nif, nif_funcs, on_load, NULL, on_upgrade, on_unload)

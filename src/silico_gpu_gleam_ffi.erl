@@ -3,22 +3,31 @@
 -export([
     nif_loaded/0,
     probe/1,
+    probe_with_options/2,
     capabilities/1,
-    format_devices/1
+    capabilities_with_options/2,
+    format_devices/1,
+    format_devices_with_options/2
 ]).
 
 nif_loaded() ->
     silico_gpu:nif_loaded().
 
 probe(MethodTag) ->
-    Opts = #{method => decode_method_opt(MethodTag)},
+    probe_with_options(MethodTag, false).
+
+probe_with_options(MethodTag, Nvml) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
     case silico_gpu:probe(Opts) of
         {ok, ErlSnap} -> {ok, to_gleam_snapshot(ErlSnap)};
         {error, Reason} -> {error, to_gleam_error(Reason)}
     end.
 
 capabilities(MethodTag) ->
-    Opts = #{method => decode_method_opt(MethodTag)},
+    capabilities_with_options(MethodTag, false).
+
+capabilities_with_options(MethodTag, Nvml) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
     case silico_gpu:capabilities(Opts) of
         {ok, CapsMap} ->
             Pairs = lists:sort(maps:to_list(CapsMap)),
@@ -28,7 +37,10 @@ capabilities(MethodTag) ->
     end.
 
 format_devices(MethodTag) ->
-    Opts = #{method => decode_method_opt(MethodTag)},
+    format_devices_with_options(MethodTag, false).
+
+format_devices_with_options(MethodTag, Nvml) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
     case silico_gpu:format_devices(Opts) of
         {ok, Bin} -> {ok, Bin};
         {error, Reason} -> {error, to_gleam_error(Reason)}
