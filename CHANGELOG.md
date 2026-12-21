@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-21
+
+### Fixed
+- Initialize `name_buf[64]` before inspecting DRM card directories in `c_src/silico_gpu_nif.c`, eliminating uninitialized stack reads, and add `on_load`/`on_upgrade` NIF callbacks so hot code upgrades succeed cleanly.
+- Replace `sscanf` numeric parsing with bounded, overflow-checked integer and hex parsers, align 64-bit PCI and sysfs numeric file caps and byte-level trimming between the C NIF and `pure_erlang` backend, and discard partial AMD KFD and NVIDIA `/proc/driver/nvidia` records on stream read errors.
+- Add source-parity tests across DRM driver tables, numeric bounds, and live NIF hot-upgrade checks.
+
 ## [0.1.1] - 2026-12-16
 
 ### Fixed
