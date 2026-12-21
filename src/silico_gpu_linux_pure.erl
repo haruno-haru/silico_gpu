@@ -11,6 +11,7 @@
     parse_nvidia_information/1,
     parse_mali_gpuinfo/1,
     parse_amdgpu_pp_dpm_sclk/1,
+    parse_kfd_properties/1,
     detect_amdgpu_is_apu/1,
     detect_amdgpu_is_apu/2,
     kernel_release_at_least/3,
@@ -18,6 +19,10 @@
     is_excluded_drm_phys/2,
     is_known_gpu_drm_driver/1
 ]).
+
+-define(MAX_U32, 16#ffffffff).
+-define(MAX_U64, 16#ffffffffffffffff).
+-define(MAX_MHZ_FOR_KHZ, (?MAX_U64 div 1000)).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -53,19 +58,38 @@ probe_raw() ->
 
 -spec kernel_release_at_least(binary() | undefined, non_neg_integer(), non_neg_integer()) -> boolean().
 kernel_release_at_least(Bin, ReqMaj, ReqMin) when is_binary(Bin) ->
-    case string:tokens(binary_to_list(Bin), ".-_ ") of
-        [MajStr, MinStr | _] ->
-            case {safe_non_neg_int(MajStr), safe_non_neg_int(MinStr)} of
-                {Maj, Min} when is_integer(Maj), is_integer(Min) ->
-                    Maj > ReqMaj orelse (Maj =:= ReqMaj andalso Min >= ReqMin);
-                _ ->
-                    false
-            end;
-        _ ->
+    case parse_kernel_major_minor(binary_to_list(Bin)) of
+        {ok, Maj, Min} ->
+            Maj > ReqMaj orelse (Maj =:= ReqMaj andalso Min >= ReqMin);
+        error ->
             false
     end;
 kernel_release_at_least(_, _, _) ->
     false.
+
+parse_kernel_major_minor(Str) ->
+    {MajStr, Rest0} = lists:splitwith(fun(C) -> C >= $0 andalso C =< $9 end, Str),
+    case {MajStr, Rest0} of
+        {[_ | _], [$. | AfterDot]} ->
+            {MinStr, Tail} = lists:splitwith(fun(C) -> C >= $0 andalso C =< $9 end, AfterDot),
+            ValidTail =
+                case Tail of
+                    [] -> true;
+                    [C | _] when C =:= $.; C =:= $-; C =:= $_; C =:= $\s; C =:= $+ -> true;
+                    _ -> false
+                end,
+            case {MinStr, ValidTail} of
+                {[_ | _], true} ->
+                    case {parse_u32_dec_str(MajStr), parse_u32_dec_str(MinStr)} of
+                        {Maj, Min} when is_integer(Maj), is_integer(Min) -> {ok, Maj, Min};
+                        _ -> error
+                    end;
+                _ ->
+                    error
+            end;
+        _ ->
+            error
+    end.
 
 %% ---------------- Probe 1: /sys/class/drm ----------------
 
@@ -313,6 +337,7 @@ is_excluded_drm_driver(<<"nv_platform">>) -> true;
 is_excluded_drm_driver(<<"tegra_drm">>) -> true;
 is_excluded_drm_driver(_) -> false.
 
+-spec is_known_gpu_drm_driver(binary() | undefined) -> boolean().
 is_known_gpu_drm_driver(<<"nvidia">>) -> true;
 is_known_gpu_drm_driver(<<"amdgpu">>) -> true;
 is_known_gpu_drm_driver(<<"radeon">>) -> true;
@@ -508,12 +533,18 @@ find_mhz_token([Tok | Rest], IsCur) ->
     case ends_with(Lower, "mhz") of
         true ->
             NumStr = lists:sublist(Lower, length(Lower) - 3),
-            case safe_pos_int(NumStr) of
-                Mhz when is_integer(Mhz), Mhz > 0 -> {ok, Mhz, IsCur};
-                _ -> find_mhz_token(Rest, IsCur)
+            case parse_pos_mhz_str(NumStr) of
+                Mhz when is_integer(Mhz) -> {ok, Mhz, IsCur};
+                undefined -> find_mhz_token(Rest, IsCur)
             end;
         false ->
             find_mhz_token(Rest, IsCur)
+    end.
+
+parse_pos_mhz_str(Str) ->
+    case parse_u64_dec_str(Str) of
+        Mhz when is_integer(Mhz), Mhz > 0, Mhz =< ?MAX_MHZ_FOR_KHZ -> Mhz;
+        _ -> undefined
     end.
 
 find_i915_gt_dir(CardDir) ->
@@ -664,7 +695,7 @@ probe_kfd() ->
                                         true -> FbVram;
                                         false -> undefined
                                     end,
-                                Details0 = #{<<"kfd.node">> => list_to_integer(Entry)},
+                                Details0 = maybe_put(#{}, <<"kfd.node">>, parse_u64_dec_str(Entry)),
                                 Details1 = maybe_put(Details0, <<"kfd.accessible">>, KfdAcc),
                                 Details2 = maybe_put(Details1, <<"kfd.simd_count">>, opt_pos(Simd)),
                                 Details3 = maybe_put(Details2, <<"kfd.wave_front_size">>, opt_pos(WaveSize)),
@@ -740,7 +771,7 @@ sum_kfd_fb_vram(MemBanksDir) ->
                     HeapType = maps:get(<<"heap_type">>, Props, -1),
                     Size = maps:get(<<"size_in_bytes">>, Props, 0),
                     case (HeapType =:= 1 orelse HeapType =:= 2) andalso Size > 0 of
-                        true -> Acc + Size;
+                        true -> min(Acc + Size, ?MAX_U64);
                         false -> Acc
                     end;
                 _ ->
@@ -751,16 +782,19 @@ sum_kfd_fb_vram(MemBanksDir) ->
         Entries
     ).
 
+-spec parse_kfd_properties(binary()) -> map().
+parse_kfd_properties(Bin) when is_binary(Bin) ->
+    parse_kv_space(Bin).
+
 parse_kv_space(Bin) ->
     Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
     lists:foldl(
         fun(Line, Acc) ->
-            case string:tokens(binary_to_list(Line), " \t") of
+            case string:tokens(binary_to_list(Line), " \t\r") of
                 [K, VStr | _] ->
-                    try list_to_integer(VStr) of
-                        N -> Acc#{list_to_binary(K) => N}
-                    catch
-                        _:_ -> Acc
+                    case parse_u64_dec_str(VStr) of
+                        N when is_integer(N) -> Acc#{list_to_binary(K) => N};
+                        undefined -> Acc
                     end;
                 _ ->
                     Acc
@@ -836,8 +870,8 @@ parse_mali_gpuinfo(Bin) when is_binary(Bin) ->
     Cores = find_mali_cores(Toks),
     {Model, Cores}.
 
-find_mali_cores([NumStr, "cores" | _]) -> safe_pos_int(NumStr);
-find_mali_cores([NumStr, "core" | _]) -> safe_pos_int(NumStr);
+find_mali_cores([NumStr, "cores" | _]) -> parse_pos_u64_dec_str(NumStr);
+find_mali_cores([NumStr, "core" | _]) -> parse_pos_u64_dec_str(NumStr);
 find_mali_cores([_ | Rest]) -> find_mali_cores(Rest);
 find_mali_cores([]) -> undefined.
 
@@ -1188,9 +1222,9 @@ apply_nvidia_info_field("GPU Firmware", V, Acc) ->
         false -> Acc#{firmware => list_to_binary(V)}
     end;
 apply_nvidia_info_field("Device Minor", V, Acc) ->
-    case all_digits(V) andalso safe_non_neg_int(V) of
-        N when is_integer(N), N =< 16#ffffffffffffffff -> Acc#{device_minor => N};
-        _ -> Acc
+    case parse_u64_dec_str(V) of
+        N when is_integer(N) -> Acc#{device_minor => N};
+        undefined -> Acc
     end;
 apply_nvidia_info_field("GPU Excluded", V, Acc) ->
     Acc#{excluded => string:lowercase(V) =:= "yes"};
@@ -1361,6 +1395,7 @@ maybe_pci_attrs(PhysDir) ->
             {unknown, undefined, read_numa_node(PhysDir)}
     end.
 
+-spec read_pci_info(string()) -> {map(), non_neg_integer() | undefined}.
 read_pci_info(PciDir) ->
     Slot =
         case read_uevent_field(PciDir, <<"PCI_SLOT_NAME=">>) of
@@ -1412,11 +1447,9 @@ read_iommu_groups(PhysDir) ->
         undefined ->
             [];
         Base ->
-            try list_to_integer(Base) of
-                N when N >= 0 -> [N];
-                _ -> []
-            catch
-                _:_ -> []
+            case parse_u64_dec_str(Base) of
+                N when is_integer(N) -> [N];
+                undefined -> []
             end
     end.
 
@@ -1434,7 +1467,7 @@ read_devfreq(PhysDir) ->
                     Bin ->
                         Vals = lists:filtermap(
                             fun(Tok) ->
-                                case safe_pos_int(Tok) of
+                                case parse_pos_u64_dec_str(Tok) of
                                     Hz when is_integer(Hz), Hz >= 1000000, Hz =< 100000000000 -> {true, Hz};
                                     _ -> false
                                 end
@@ -1522,13 +1555,36 @@ list_dir_fold(Dir, Label, Fun) ->
 read_trimmed(Path) ->
     case prim_file:read_file(Path) of
         {ok, Bin} ->
-            S = string:trim(binary_to_list(Bin), both, " \t\r\n\0"),
-            case S of
-                "" -> undefined;
-                _ -> list_to_binary(S)
+            case trim_ascii_bytes(Bin) of
+                <<>> ->
+                    undefined;
+                Trimmed ->
+                    case binary:match(Trimmed, <<0>>) of
+                        nomatch -> Trimmed;
+                        _ -> undefined
+                    end
             end;
         _ ->
             undefined
+    end.
+
+trim_ascii_bytes(Bin) ->
+    B1 = trim_ascii_leading(Bin),
+    trim_ascii_trailing(B1, byte_size(B1)).
+
+trim_ascii_leading(<<C, Rest/binary>>)
+  when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n; C =:= 0 ->
+    trim_ascii_leading(Rest);
+trim_ascii_leading(Bin) ->
+    Bin.
+
+trim_ascii_trailing(_Bin, 0) ->
+    <<>>;
+trim_ascii_trailing(Bin, Len) ->
+    C = binary:at(Bin, Len - 1),
+    case C =:= $\s orelse C =:= $\t orelse C =:= $\r orelse C =:= $\n orelse C =:= 0 of
+        true -> trim_ascii_trailing(Bin, Len - 1);
+        false -> binary:part(Bin, 0, Len)
     end.
 
 mask_opt_int(N, Mask) when is_integer(N) -> N band Mask;
@@ -1545,35 +1601,16 @@ read_hex_u32(Path) ->
         undefined ->
             undefined;
         Bin ->
-            S0 = string:lowercase(binary_to_list(Bin)),
+            S0 = binary_to_list(Bin),
             S =
                 case S0 of
-                    "0x" ++ Rest -> Rest;
+                    [$0, C | Rest] when C =:= $x; C =:= $X -> Rest;
                     _ -> S0
                 end,
-            case S of
-                [C | _] when C =/= $+, C =/= $- ->
-                    try list_to_integer(S, 16) of
-                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
-                        _ -> undefined
-                    catch
-                        _:_ -> undefined
-                    end;
-                _ ->
-                    undefined
-            end
-    end.
-
-read_u64_dec(Path) ->
-    case read_trimmed(Path) of
-        undefined ->
-            undefined;
-        Bin ->
-            S = binary_to_list(Bin),
-            case all_digits(S) of
+            case all_hex_digits(S) of
                 true ->
-                    try list_to_integer(S) of
-                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                    try list_to_integer(S, 16) of
+                        N when N >= 0, N =< ?MAX_U64 -> N;
                         _ -> undefined
                     catch
                         _:_ -> undefined
@@ -1583,17 +1620,16 @@ read_u64_dec(Path) ->
             end
     end.
 
+read_u64_dec(Path) ->
+    case read_trimmed(Path) of
+        undefined -> undefined;
+        Bin -> parse_u64_dec_str(binary_to_list(Bin))
+    end.
+
 read_dec_int(Path) ->
     case read_trimmed(Path) of
-        undefined ->
-            undefined;
-        Bin ->
-            try list_to_integer(binary_to_list(Bin)) of
-                N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
-                _ -> undefined
-            catch
-                _:_ -> undefined
-            end
+        undefined -> undefined;
+        Bin -> parse_i64_str(binary_to_list(Bin))
     end.
 
 read_pos_dec_int(Path) ->
@@ -1602,17 +1638,45 @@ read_pos_dec_int(Path) ->
         _ -> undefined
     end.
 
-safe_pos_int(Str) ->
-    try list_to_integer(Str) of
-        N when N > 0 -> N;
-        _ -> undefined
-    catch
-        _:_ -> undefined
+parse_u64_dec_str(Str) ->
+    case all_digits(Str) of
+        true ->
+            try list_to_integer(Str) of
+                N when N >= 0, N =< ?MAX_U64 -> N;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end;
+        false ->
+            undefined
     end.
 
-safe_non_neg_int(Str) ->
+parse_pos_u64_dec_str(Str) ->
+    case parse_u64_dec_str(Str) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> undefined
+    end.
+
+parse_u32_dec_str(Str) ->
+    case parse_u64_dec_str(Str) of
+        N when is_integer(N), N =< ?MAX_U32 -> N;
+        _ -> undefined
+    end.
+
+parse_i64_str("-" ++ Rest = Str) ->
+    case all_digits(Rest) of
+        true -> parse_i64_bounds(Str);
+        false -> undefined
+    end;
+parse_i64_str(Str) ->
+    case all_digits(Str) of
+        true -> parse_i64_bounds(Str);
+        false -> undefined
+    end.
+
+parse_i64_bounds(Str) ->
     try list_to_integer(Str) of
-        N when N >= 0 -> N;
+        N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
         _ -> undefined
     catch
         _:_ -> undefined
@@ -1624,12 +1688,26 @@ opt_dri_path(Name) -> list_to_binary("/dev/dri/" ++ Name).
 opt_pos(N) when is_integer(N), N > 0 -> N;
 opt_pos(_) -> undefined.
 
-scale_opt(N, Factor) when is_integer(N), N > 0 -> N * Factor;
-scale_opt(_, _) -> undefined.
+scale_opt(N, Factor) when is_integer(N), N > 0, is_integer(Factor), Factor > 0, N =< (?MAX_U64 div Factor) ->
+    N * Factor;
+scale_opt(_, _) ->
+    undefined.
 
 all_digits([_ | _] = S) ->
     lists:all(fun(C) -> C >= $0 andalso C =< $9 end, S);
 all_digits(_) ->
+    false.
+
+all_hex_digits([_ | _] = S) ->
+    lists:all(
+        fun(C) ->
+            (C >= $0 andalso C =< $9) orelse
+                (C >= $a andalso C =< $f) orelse
+                (C >= $A andalso C =< $F)
+        end,
+        S
+    );
+all_hex_digits(_) ->
     false.
 
 ends_with(Str, Suffix) ->

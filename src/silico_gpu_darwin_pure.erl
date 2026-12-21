@@ -211,7 +211,8 @@ extract_parent_vram_bytes(PropsBin) ->
                     V2;
                 _ ->
                     case extract_int_or_le_prop(PropsBin, <<"VRAM,totalMB">>) of
-                        Mb when is_integer(Mb), Mb > 0 -> Mb * 1024 * 1024;
+                        Mb when is_integer(Mb), Mb > 0, Mb =< (16#ffffffffffffffff div (1024 * 1024)) ->
+                            Mb * 1024 * 1024;
                         _ -> undefined
                     end
             end

@@ -193,7 +193,7 @@ static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
         memcpy(buf, p, n);
         buf[n] = '\0';
         while (n > 0 && buf[n - 1] == '\0') n--;
-        if (n == 0) {
+        if (n == 0 || buf[0] == '\0') {
             buf[0] = '\0';
             return 0;
         }
@@ -465,7 +465,10 @@ static void probe_macos_accelerators(
                 }
                 if (parent_vram == 0) {
                     vref = IORegistryEntryCreateCFProperty(parent, CFSTR("VRAM,totalMB"), kCFAllocatorDefault, 0);
-                    if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0) parent_vram = vram_tmp * 1024ULL * 1024ULL;
+                    if (vref && cf_to_u64(vref, &vram_tmp) && vram_tmp > 0 &&
+                        vram_tmp <= UINT64_MAX / (1024ULL * 1024ULL)) {
+                        parent_vram = vram_tmp * 1024ULL * 1024ULL;
+                    }
                     if (vref) CFRelease(vref);
                 }
             }
@@ -667,49 +670,165 @@ static int all_digits_str(const char *s) {
     return 1;
 }
 
-static int read_file_str(const char *path, char *buf, size_t cap) {
-    if (!path || !buf || cap == 0) return 0;
-    FILE *f = fopen(path, "r");
+static int is_ascii_trim_byte(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0';
+}
+
+static int read_file_str_ex(const char *path, char *buf, size_t cap, int reject_truncated) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    if (!path) return 0;
+    FILE *f = fopen(path, "rb");
     if (!f) return 0;
     size_t n = fread(buf, 1, cap - 1, f);
+    int io_err = ferror(f);
+    int truncated = 0;
+    if (!io_err && reject_truncated && n == cap - 1) {
+        int extra = fgetc(f);
+        if (ferror(f)) {
+            io_err = 1;
+        } else if (extra != EOF) {
+            truncated = 1;
+        }
+    }
     fclose(f);
+    if (io_err || truncated || n == 0) {
+        buf[0] = '\0';
+        return 0;
+    }
     buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
-                     buf[n - 1] == ' '  || buf[n - 1] == '\t' || buf[n - 1] == '\0')) {
+    while (n > 0 && is_ascii_trim_byte((unsigned char)buf[n - 1])) {
         buf[--n] = '\0';
     }
     size_t start = 0;
-    while (start < n && (buf[start] == ' ' || buf[start] == '\t' ||
-                         buf[start] == '\r' || buf[start] == '\n' || buf[start] == '\0')) {
+    while (start < n && is_ascii_trim_byte((unsigned char)buf[start])) {
         start++;
     }
     if (start > 0) {
         n -= start;
         memmove(buf, buf + start, n + 1);
     }
-    return n > 0 && buf[0] != '\0';
+    if (n == 0 || memchr(buf, '\0', n) != NULL) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return 1;
 }
 
-static int read_file_u64_base(const char *path, int base, uint64_t *out) {
-    char buf[64];
-    if (!read_file_str(path, buf, sizeof(buf))) return 0;
-    if (buf[0] == '-' || buf[0] == '+') return 0;
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    return read_file_str_ex(path, buf, cap, 0);
+}
+
+static int parse_u64_str(const char *s, int base, uint64_t *out) {
+    if (!s || !out || s[0] == '\0') return 0;
+    const char *p = s;
+    if (base == 16) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            p += 2;
+        }
+        if (p[0] == '\0') return 0;
+        for (const char *q = p; *q != '\0'; q++) {
+            if (!isxdigit((unsigned char)*q)) return 0;
+        }
+    } else if (base == 10) {
+        for (const char *q = p; *q != '\0'; q++) {
+            if (!isdigit((unsigned char)*q)) return 0;
+        }
+    } else {
+        return 0;
+    }
     char *end = NULL;
     errno = 0;
-    unsigned long long v = strtoull(buf, &end, base);
-    if (errno != 0 || end == buf || *end != '\0') return 0;
+    unsigned long long v = strtoull(p, &end, base);
+    if (errno != 0 || end == p || *end != '\0') return 0;
     *out = (uint64_t)v;
     return 1;
 }
 
-static int read_file_i64(const char *path, int64_t *out) {
-    char buf[64];
-    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+static int parse_u32_str(const char *s, uint32_t *out) {
+    uint64_t v = 0;
+    if (!out || !parse_u64_str(s, 10, &v) || v > UINT32_MAX) return 0;
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static int parse_u32_span(const char *s, size_t len, uint32_t *out) {
+    if (!s || !out || len == 0) return 0;
+    for (size_t j = 0; j < len; j++) {
+        if (!isdigit((unsigned char)s[j])) return 0;
+    }
+    size_t i = 0;
+    while (i + 1 < len && s[i] == '0') i++;
+    size_t sig_len = len - i;
+    if (sig_len > 10) return 0;
+    char tmp[16];
+    memcpy(tmp, s + i, sig_len);
+    tmp[sig_len] = '\0';
+    return parse_u32_str(tmp, out);
+}
+
+static int parse_i64_str(const char *s, int64_t *out) {
+    if (!s || !out || s[0] == '\0') return 0;
+    const char *p = (s[0] == '-') ? (s + 1) : s;
+    if (!all_digits_str(p)) return 0;
     char *end = NULL;
     errno = 0;
-    long long v = strtoll(buf, &end, 10);
-    if (errno != 0 || end == buf || *end != '\0') return 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return 0;
     *out = (int64_t)v;
+    return 1;
+}
+
+static int read_file_u64_base(const char *path, int base, uint64_t *out) {
+    char buf[128] = "";
+    if (!read_file_str_ex(path, buf, sizeof(buf), 1)) return 0;
+    return parse_u64_str(buf, base, out);
+}
+
+static int read_file_i64(const char *path, int64_t *out) {
+    char buf[128] = "";
+    if (!read_file_str_ex(path, buf, sizeof(buf), 1)) return 0;
+    return parse_i64_str(buf, out);
+}
+
+static int drain_overlong_line(FILE *f, const char *line, size_t cap) {
+    size_t len = strlen(line);
+    if (len == cap - 1 && line[len - 1] != '\n') {
+        int ch;
+        int had_more = 0;
+        while ((ch = fgetc(f)) != EOF) {
+            had_more = 1;
+            if (ch == '\n') break;
+        }
+        return had_more;
+    }
+    return 0;
+}
+
+static int parse_kfd_kv_u64_line(const char *line, char *key_out, size_t key_cap, uint64_t *val_out) {
+    if (!line || !key_out || key_cap == 0 || !val_out) return 0;
+    key_out[0] = '\0';
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '\r' || *p == '\n') return 0;
+    const char *kstart = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    size_t klen = (size_t)(p - kstart);
+    if (klen == 0 || klen >= key_cap) return 0;
+    if (*p != ' ' && *p != '\t') return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *vstart = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    size_t vlen = (size_t)(p - vstart);
+    if (vlen == 0 || vlen >= 64) return 0;
+    char vbuf[64];
+    memcpy(vbuf, vstart, vlen);
+    vbuf[vlen] = '\0';
+    uint64_t v = 0;
+    if (!parse_u64_str(vbuf, 10, &v)) return 0;
+    memcpy(key_out, kstart, klen);
+    key_out[klen] = '\0';
+    *val_out = v;
     return 1;
 }
 
@@ -830,15 +949,12 @@ static int read_module_name(const char *dev_dir, char *out, size_t cap) {
 
 static void read_iommu_group_into_list(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *groups_list) {
     char path[PATH_MAX];
-    char base[64];
+    char base[64] = "";
     if (!join_path(path, sizeof(path), dev_dir, "/iommu_group")) return;
     if (!read_link_basename(path, base, sizeof(base))) return;
-    if (!isdigit((unsigned char)base[0])) return;
-    char *end = NULL;
-    errno = 0;
-    unsigned long gid = strtoul(base, &end, 10);
-    if (errno == 0 && end != base && *end == '\0') {
-        *groups_list = enif_make_list_cell(env, enif_make_uint64(env, (uint64_t)gid), *groups_list);
+    uint64_t gid = 0;
+    if (parse_u64_str(base, 10, &gid)) {
+        *groups_list = enif_make_list_cell(env, enif_make_uint64(env, gid), *groups_list);
     }
 }
 
@@ -888,25 +1004,30 @@ static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM 
         if (f) {
             char avail_buf[8192];
             size_t n = fread(avail_buf, 1, sizeof(avail_buf) - 1, f);
-            int truncated = (n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
+            int io_err = ferror(f);
+            int truncated = (!io_err && n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
             fclose(f);
-            if (truncated) {
-                while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
-            }
-            avail_buf[n] = '\0';
-            const char *p = avail_buf;
-            while (*p) {
-                while (*p && isspace((unsigned char)*p)) p++;
-                if (!*p) break;
-                char *end = NULL;
-                errno = 0;
-                unsigned long long hz = strtoull(p, &end, 10);
-                if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
-                    hz >= 1000000ULL && hz <= 100000000000ULL) {
-                    if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
-                    if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
-                    p = end;
-                } else {
+            if (!io_err) {
+                if (truncated) {
+                    while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
+                }
+                avail_buf[n] = '\0';
+                const char *p = avail_buf;
+                while (*p) {
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (!*p) break;
+                    if (isdigit((unsigned char)*p)) {
+                        char *end = NULL;
+                        errno = 0;
+                        unsigned long long hz = strtoull(p, &end, 10);
+                        if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
+                            hz >= 1000000ULL && hz <= 100000000000ULL) {
+                            if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
+                            if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
+                            p = end;
+                            continue;
+                        }
+                    }
                     while (*p && !isspace((unsigned char)*p)) p++;
                 }
             }
@@ -982,8 +1103,20 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
 
 static int kernel_release_at_least(const char *rel, unsigned int req_maj, unsigned int req_min) {
     if (!rel || !isdigit((unsigned char)rel[0])) return 0;
-    unsigned int maj = 0, min = 0;
-    if (sscanf(rel, "%u.%u", &maj, &min) != 2) return 0;
+    const char *p = rel;
+    while (isdigit((unsigned char)*p)) p++;
+    size_t maj_len = (size_t)(p - rel);
+    if (maj_len == 0 || *p != '.') return 0;
+
+    const char *min_start = p + 1;
+    const char *q = min_start;
+    while (isdigit((unsigned char)*q)) q++;
+    size_t min_len = (size_t)(q - min_start);
+    if (min_len == 0) return 0;
+    if (*q != '\0' && *q != '.' && *q != '-' && *q != '_' && *q != ' ' && *q != '+') return 0;
+
+    uint32_t maj = 0, min = 0;
+    if (!parse_u32_span(rel, maj_len, &maj) || !parse_u32_span(min_start, min_len, &min)) return 0;
     return (maj > req_maj) || (maj == req_maj && min >= req_min);
 }
 
@@ -1228,22 +1361,17 @@ static void enrich_linux_amdgpu(
                     while (*p && !isspace((unsigned char)*p) && *p != '*') p++;
                     size_t len = (size_t)(p - start);
                     if (len > 3 && strncasecmp(start + len - 3, "mhz", 3) == 0) {
-                        char num[32];
+                        char num[64];
                         size_t nlen = len - 3;
                         if (nlen > 0 && nlen < sizeof(num)) {
                             memcpy(num, start, nlen);
                             num[nlen] = '\0';
-                            if (all_digits_str(num)) {
-                                char *end = NULL;
-                                errno = 0;
-                                unsigned long long mhz = strtoull(num, &end, 10);
-                                if (errno == 0 && end != num && *end == '\0' &&
-                                    mhz > 0 && mhz <= UINT64_MAX / 1000ULL) {
-                                    if (min_mhz == 0 || mhz < min_mhz) min_mhz = (uint64_t)mhz;
-                                    if (mhz > max_mhz) max_mhz = (uint64_t)mhz;
-                                    if (is_cur) cur_mhz = (uint64_t)mhz;
-                                    break;
-                                }
+                            uint64_t mhz = 0;
+                            if (parse_u64_str(num, 10, &mhz) && mhz > 0 && mhz <= UINT64_MAX / 1000ULL) {
+                                if (min_mhz == 0 || mhz < min_mhz) min_mhz = mhz;
+                                if (mhz > max_mhz) max_mhz = mhz;
+                                if (is_cur) cur_mhz = mhz;
+                                break;
                             }
                         }
                     }
@@ -1620,20 +1748,30 @@ static uint64_t sum_kfd_fb_vram(const char *mem_banks_dir) {
         if (!join_path(fpath, sizeof(fpath), ppath, "/properties")) continue;
         FILE *f = fopen(fpath, "r");
         if (!f) continue;
-        int64_t heap_type = -1;
+        int has_heap_type = 0;
+        uint64_t heap_type = 0;
         uint64_t size_bytes = 0;
-        char line[256];
+        char line[512];
         while (fgets(line, sizeof(line), f)) {
+            if (drain_overlong_line(f, line, sizeof(line))) continue;
             char key[64];
-            long long val = 0;
-            if (sscanf(line, "%63s %lld", key, &val) == 2) {
-                if (strcmp(key, "heap_type") == 0) heap_type = (int64_t)val;
-                else if (strcmp(key, "size_in_bytes") == 0 && val > 0) size_bytes = (uint64_t)val;
+            uint64_t val = 0;
+            if (parse_kfd_kv_u64_line(line, key, sizeof(key), &val)) {
+                if (strcmp(key, "heap_type") == 0) {
+                    heap_type = val;
+                    has_heap_type = 1;
+                } else if (strcmp(key, "size_in_bytes") == 0 && val > 0) {
+                    size_bytes = val;
+                }
             }
         }
         fclose(f);
-        if ((heap_type == 1 || heap_type == 2) && size_bytes > 0) {
-            total += size_bytes;
+        if (has_heap_type && (heap_type == 1 || heap_type == 2) && size_bytes > 0) {
+            if (size_bytes > UINT64_MAX - total) {
+                total = UINT64_MAX;
+            } else {
+                total += size_bytes;
+            }
         }
     }
     closedir(d);
@@ -1666,21 +1804,22 @@ static void probe_linux_kfd(
         uint64_t simd = 0, simd_per_cu = 0, gfx_ver = 0, max_clk = 0;
         uint64_t cpu_cores = 0, wave_size = 0, lds_kb = 0;
         uint64_t render_minor = 0, domain = 0, loc_id = 0;
-        char line[256];
+        char line[512];
         while (fgets(line, sizeof(line), f)) {
+            if (drain_overlong_line(f, line, sizeof(line))) continue;
             char key[64];
-            unsigned long long val = 0;
-            if (sscanf(line, "%63s %llu", key, &val) == 2) {
-                if (strcmp(key, "simd_count") == 0) simd = (uint64_t)val;
-                else if (strcmp(key, "simd_per_cu") == 0) simd_per_cu = (uint64_t)val;
-                else if (strcmp(key, "gfx_target_version") == 0) gfx_ver = (uint64_t)val;
-                else if (strcmp(key, "max_engine_clk_fcompute") == 0) max_clk = (uint64_t)val;
-                else if (strcmp(key, "cpu_cores_count") == 0) cpu_cores = (uint64_t)val;
-                else if (strcmp(key, "wave_front_size") == 0) wave_size = (uint64_t)val;
-                else if (strcmp(key, "lds_size_in_kb") == 0) lds_kb = (uint64_t)val;
-                else if (strcmp(key, "drm_render_minor") == 0) render_minor = (uint64_t)val;
-                else if (strcmp(key, "domain") == 0) domain = (uint64_t)val;
-                else if (strcmp(key, "location_id") == 0) loc_id = (uint64_t)val;
+            uint64_t val = 0;
+            if (parse_kfd_kv_u64_line(line, key, sizeof(key), &val)) {
+                if (strcmp(key, "simd_count") == 0) simd = val;
+                else if (strcmp(key, "simd_per_cu") == 0) simd_per_cu = val;
+                else if (strcmp(key, "gfx_target_version") == 0) gfx_ver = val;
+                else if (strcmp(key, "max_engine_clk_fcompute") == 0) max_clk = val;
+                else if (strcmp(key, "cpu_cores_count") == 0) cpu_cores = val;
+                else if (strcmp(key, "wave_front_size") == 0) wave_size = val;
+                else if (strcmp(key, "lds_size_in_kb") == 0) lds_kb = val;
+                else if (strcmp(key, "drm_render_minor") == 0) render_minor = val;
+                else if (strcmp(key, "domain") == 0) domain = val;
+                else if (strcmp(key, "location_id") == 0) loc_id = val;
             }
         }
         fclose(f);
@@ -1748,11 +1887,9 @@ static void probe_linux_kfd(
             }
         }
 
-        char *node_end = NULL;
-        errno = 0;
-        unsigned long long kfd_node_id = strtoull(ent->d_name, &node_end, 10);
-        if (errno == 0 && node_end != ent->d_name && *node_end == '\0') {
-            map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, (uint64_t)kfd_node_id));
+        uint64_t kfd_node_id = 0;
+        if (parse_u64_str(ent->d_name, 10, &kfd_node_id)) {
+            map_put_bin_key(env, &details, "kfd.node", enif_make_uint64(env, kfd_node_id));
         }
         if (has_kfd_dev) map_put_bin_key(env, &details, "kfd.accessible", enif_make_atom(env, kfd_rw ? "true" : "false"));
         if (simd > 0) map_put_bin_key(env, &details, "kfd.simd_count", enif_make_uint64(env, simd));
@@ -1822,12 +1959,10 @@ static void probe_linux_mali_kbase(
                 if (tok && tok[0] != '\0') map_put(env, &dev, "model", make_bin(env, tok));
                 char *prev = tok;
                 while ((tok = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
-                    if ((strcmp(tok, "cores") == 0 || strcmp(tok, "core") == 0) && prev && all_digits_str(prev)) {
-                        char *cend = NULL;
-                        errno = 0;
-                        unsigned long long c = strtoull(prev, &cend, 10);
-                        if (errno == 0 && cend != prev && *cend == '\0' && c > 0) {
-                            map_put(env, &dev, "compute_units", enif_make_uint64(env, (uint64_t)c));
+                    if ((strcmp(tok, "cores") == 0 || strcmp(tok, "core") == 0) && prev) {
+                        uint64_t c = 0;
+                        if (parse_u64_str(prev, 10, &c) && c > 0) {
+                            map_put(env, &dev, "compute_units", enif_make_uint64(env, c));
                         }
                         break;
                     }
@@ -2115,8 +2250,9 @@ static void probe_linux_nvidia_proc(
         uint64_t minor = 0;
         int excluded = 0;
 
-        char line[256];
+        char line[512];
         while (fgets(line, sizeof(line), inf)) {
+            if (drain_overlong_line(inf, line, sizeof(line))) continue;
             char *colon = strchr(line, ':');
             if (!colon) continue;
             *colon = '\0';
@@ -2138,12 +2274,10 @@ static void probe_linux_nvidia_proc(
                 copy_str_bounded(slot, sizeof(slot), v);
             } else if (strcmp(k, "GPU Firmware") == 0) {
                 if (!is_nvidia_placeholder(v)) copy_str_bounded(firmware, sizeof(firmware), v);
-            } else if (strcmp(k, "Device Minor") == 0 && all_digits_str(v)) {
-                char *mend = NULL;
-                errno = 0;
-                unsigned long long mv = strtoull(v, &mend, 10);
-                if (errno == 0 && mend != v && *mend == '\0') {
-                    minor = (uint64_t)mv;
+            } else if (strcmp(k, "Device Minor") == 0) {
+                uint64_t mv = 0;
+                if (parse_u64_str(v, 10, &mv)) {
+                    minor = mv;
                     has_minor = 1;
                 }
             } else if (strcmp(k, "GPU Excluded") == 0) {

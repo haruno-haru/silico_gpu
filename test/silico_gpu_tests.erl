@@ -937,10 +937,85 @@ pci_mask_and_edge_input_test() ->
             "Device Minor: \t +0\n"
             "Bus Location: \t 0000:01:00.0\n"
         >>),
-        ?assertNot(maps:is_key(device_minor, BadMinorInfo))
+        ?assertNot(maps:is_key(device_minor, BadMinorInfo)),
+
+        %% CRLF, vertical-tab/form-feed sign bypass, embedded NUL, and double-prefix edge inputs
+        CrlfDir = filename:join(TmpRoot, "0000:03:00.0"),
+        EdgeDir = filename:join(TmpRoot, "0000:04:00.0"),
+        ok = filelib:ensure_dir(filename:join(CrlfDir, "x")),
+        ok = filelib:ensure_dir(filename:join(EdgeDir, "x")),
+        ok = file:write_file(filename:join(CrlfDir, "vendor"), <<"0x10de\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "device"), <<" 27b8\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "current_link_width"), <<"16\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "max_link_width"), <<"8", 0, "\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "numa_node"), <<"0\r\n">>),
+        {CrlfPci, CrlfNuma} = silico_gpu_linux_pure:read_pci_info(CrlfDir),
+        ?assertEqual(16#10de, maps:get(vendor_id, CrlfPci)),
+        ?assertEqual(16#27b8, maps:get(device_id, CrlfPci)),
+        ?assertEqual(16, maps:get(current_link_width, CrlfPci)),
+        ?assertEqual(8, maps:get(max_link_width, CrlfPci)),
+        ?assertEqual(0, CrlfNuma),
+
+        ok = file:write_file(filename:join(EdgeDir, "vendor"), <<12, "10de\n">>),
+        ok = file:write_file(filename:join(EdgeDir, "device"), <<"0x0x27b8\n">>),
+        ok = file:write_file(filename:join(EdgeDir, "subsystem_vendor"), <<"1", 0, "X">>),
+        ok = file:write_file(filename:join(EdgeDir, "current_link_width"), <<11, "-1">>),
+        ok = file:write_file(filename:join(EdgeDir, "max_link_width"), <<12, "+16">>),
+        ok = file:write_file(filename:join(EdgeDir, "revision"), <<(binary:copy(<<"0">>, 62))/binary, "1x">>),
+        ok = file:write_file(filename:join(EdgeDir, "numa_node"), <<"+0\n">>),
+        {EdgePci, EdgeNuma} = silico_gpu_linux_pure:read_pci_info(EdgeDir),
+        ?assertNot(maps:is_key(vendor_id, EdgePci)),
+        ?assertNot(maps:is_key(device_id, EdgePci)),
+        ?assertNot(maps:is_key(subsystem_vendor_id, EdgePci)),
+        ?assertNot(maps:is_key(current_link_width, EdgePci)),
+        ?assertNot(maps:is_key(max_link_width, EdgePci)),
+        ?assertNot(maps:is_key(revision, EdgePci)),
+        ?assertEqual(undefined, EdgeNuma)
     after
         _ = file:del_dir_r(TmpRoot)
     end.
+
+numeric_bounds_and_kfd_parser_parity_test() ->
+    %% Kernel release overflow and separator strictness
+    ?assertEqual(true, silico_gpu_linux_pure:kernel_release_at_least(<<"6.7">>, 6, 7)),
+    ?assertEqual(true, silico_gpu_linux_pure:kernel_release_at_least(<<"6.7-rc1">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"4294967296.7">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"6.4294967296">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"6.7rc1">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"6-7">>, 6, 7)),
+    ?assertEqual(false, silico_gpu_linux_pure:kernel_release_at_least(<<"+6.7">>, 6, 7)),
+
+    %% MHz -> kHz overflow boundary and sign rejection
+    ?assertEqual(#{}, silico_gpu_linux_pure:parse_amdgpu_pp_dpm_sclk(<<"0: +1MHz *\n">>)),
+    ?assertEqual(#{}, silico_gpu_linux_pure:parse_amdgpu_pp_dpm_sclk(<<"0: 18446744073709552MHz *\n">>)),
+    MaxDpm = silico_gpu_linux_pure:parse_amdgpu_pp_dpm_sclk(<<"0: 18446744073709551MHz *\r\n">>),
+    ?assertEqual(18446744073709551000, maps:get(min_freq_khz, MaxDpm)),
+    ?assertEqual(18446744073709551000, maps:get(max_freq_khz, MaxDpm)),
+    ?assertEqual(18446744073709551000, maps:get(cur_freq_khz, MaxDpm)),
+
+    %% KFD properties strict unsigned 64-bit parsing (no sign wrap, trailing junk, or u64 overflow)
+    KfdProps = silico_gpu_linux_pure:parse_kfd_properties(<<
+        "simd_count -4\n"
+        "simd_per_cu 12abc\n"
+        "max_engine_clk_fcompute 100x\n"
+        "gfx_target_version +100306\n"
+        "lds_size_in_kb 18446744073709551616\n"
+        "size_in_bytes 9223372036854775808\r\n"
+        "wave_front_size 32\r\n"
+    >>),
+    ?assertNot(maps:is_key(<<"simd_count">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"simd_per_cu">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"max_engine_clk_fcompute">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"gfx_target_version">>, KfdProps)),
+    ?assertNot(maps:is_key(<<"lds_size_in_kb">>, KfdProps)),
+    ?assertEqual(9223372036854775808, maps:get(<<"size_in_bytes">>, KfdProps)),
+    ?assertEqual(32, maps:get(<<"wave_front_size">>, KfdProps)),
+
+    %% Mali gpuinfo strict core-count parsing
+    ?assertEqual({<<"Mali-G610">>, undefined},
+                 silico_gpu_linux_pure:parse_mali_gpuinfo(<<"Mali-G610 +4 cores">>)),
+    ?assertEqual({<<"Mali-G610">>, undefined},
+                 silico_gpu_linux_pure:parse_mali_gpuinfo(<<"Mali-G610 18446744073709551616 cores">>)).
 
 drm_driver_table_source_parity_test() ->
     CPath = filename:join(["c_src", "silico_gpu_nif.c"]),
@@ -975,7 +1050,9 @@ extract_c_string_array(Bin, FnHeader, ArrayMarker) ->
     {ArrPos, ArrLen} = binary:match(AfterFn, ArrayMarker),
     AfterArr = binary:part(AfterFn, ArrPos + ArrLen, byte_size(AfterFn) - (ArrPos + ArrLen)),
     {EndPos, _} = binary:match(AfterArr, <<"};">>),
-    Body = binary:part(AfterArr, 0, EndPos),
+    Body0 = binary:part(AfterArr, 0, EndPos),
+    Body1 = re:replace(Body0, <<"/\\*.*?\\*/">>, <<>>, [global, dotall, {return, binary}]),
+    Body = re:replace(Body1, <<"//[^\n]*">>, <<>>, [global, {return, binary}]),
     {match, Matches} = re:run(Body, <<"\"([^\"]+)\"">>, [global, {capture, [1], binary}]),
     lists:sort([M || [M] <- Matches]).
 
