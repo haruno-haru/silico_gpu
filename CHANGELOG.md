@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.3] - 2026-12-24
+
+### Added
+- Opt-in read-only Linux NVML enrichment (`nvml: true` / `SILICO_GPU_NVML=1`) via dynamic `dlopen("libnvidia-ml.so.1")` with zero hard link dependency, deterministic fake-NVML C/BEAM fixture coverage, and safe cross-upgrade NIF handoff.
+- Upstream PCIe root-port and switch bridge geometry probing (`bridge_max_link_*`, `bridge_cur_link_*`, `effective_link_*`) to surface PCIe link bottlenecks.
+- NVIDIA Jetson SoC DeviceTree compatible mapping (`gk20a` / `sm_32`, `gm20b` / `sm_53`, `gp10b` / `sm_62`, `gv11b` / `sm_72`, `ga10b` / `sm_87`) into normalized `architecture`, `model`, and `details["nvidia.architecture"]` with full C NIF and `pure_erlang` parity.
+
+### Fixed
+- Gate Linux PCIe link speed and width sysfs reads on runtime-PM active status to prevent waking suspended discrete GPUs, and harden `read_dt_compatible` error handling in `c_src/silico_gpu_nif.c`.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed
