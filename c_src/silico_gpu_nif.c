@@ -970,8 +970,12 @@ static int read_dt_compatible(const char *dev_dir, char *buf, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     size_t n = fread(buf, 1, cap - 1, f);
+    int io_err = ferror(f);
     fclose(f);
-    if (n == 0) return 0;
+    if (io_err || n == 0) {
+        buf[0] = '\0';
+        return 0;
+    }
     buf[n] = '\0';
     return strlen(buf) > 0;
 }

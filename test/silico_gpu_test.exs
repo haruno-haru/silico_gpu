@@ -326,6 +326,65 @@ defmodule Silico.GPUTest do
     assert is_binary(Jason.encode!(idle_cross_snap))
   end
 
+  test "maps NVIDIA Tegra SoC device-tree compatibles to architecture and model" do
+    cases = [
+      {"nvidia,gk20a", "sm_32", "NVIDIA Tegra Kepler GK20A", "kepler"},
+      {"nvidia,gm20b", "sm_53", "NVIDIA Tegra Maxwell GM20B", "maxwell"},
+      {"nvidia,tegra210-gm20b", "sm_53", "NVIDIA Tegra Maxwell GM20B", "maxwell"},
+      {"nvidia,gp10b", "sm_62", "NVIDIA Tegra Pascal GP10B", "pascal"},
+      {"nvidia,gv11b", "sm_72", "NVIDIA Tegra Volta GV11B", "volta"},
+      {"nvidia,ga10b", "sm_87", "NVIDIA Tegra Ampere GA10B", "ampere"}
+    ]
+
+    for {compat, exp_arch, exp_model, exp_arch_name} <- cases do
+      raw = %{
+        os: :linux,
+        arch: :aarch64,
+        kernel_release: "5.10.0-tegra",
+        complete: true,
+        warnings: [],
+        raw_devices: [
+          %{
+            id: "/sys/devices/platform/17000000.gpu",
+            name: "nvhost-gpu",
+            vendor: "NVIDIA",
+            family: "nvidia",
+            kind: :integrated,
+            bus: :soc,
+            memory_model: :unified,
+            driver: "gk20a",
+            state: :ready,
+            device_path: "/dev/nvhost-gpu",
+            accessible: true,
+            details: %{
+              "linux.subsystem" => "platform",
+              "dt.compatible" => compat
+            }
+          }
+        ]
+      }
+
+      nif_snap = :silico_gpu.normalize_raw(raw, :nif) |> GPU.from_erlang()
+      pure_snap = :silico_gpu.normalize_raw(raw, :pure_erlang) |> GPU.from_erlang()
+
+      assert nif_snap.devices == pure_snap.devices
+      assert [%Device{} = gpu] = nif_snap.devices
+      assert gpu.vendor == "NVIDIA"
+      assert gpu.family == "nvidia"
+      assert gpu.architecture == exp_arch
+      assert gpu.model == exp_model
+      assert gpu.kind == :integrated
+      assert gpu.bus == :soc
+      assert gpu.memory_model == :unified
+      assert gpu.vram_bytes == nil
+      assert gpu.details["dt.compatible"] == compat
+      assert gpu.details["nvidia.architecture"] == exp_arch_name
+
+      assert {:ok, summary} = GPU.format_devices(nif_snap)
+      assert summary =~ "NVIDIA / nvidia (arch=#{exp_arch}, #{exp_model})"
+    end
+  end
+
   defp strip_live_fields(%Device{pci: %PCI{} = pci} = dev) do
     %{
       dev

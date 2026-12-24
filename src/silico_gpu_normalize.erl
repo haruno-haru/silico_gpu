@@ -7,7 +7,8 @@
     detect_host/0,
     detect_arch/1,
     parse_pci_link_speed_mts/1,
-    format_amd_gfx_version/1
+    format_amd_gfx_version/1,
+    classify_nvidia_dt_compatible/1
 ]).
 
 -define(SNAPSHOT_VSN, 1).
@@ -279,11 +280,12 @@ normalize_device(Raw) ->
 
     Vendor = first_defined([opt_nonempty_bin(maps:get(vendor, Raw, undefined)), InfVendor]),
     Family = first_defined([opt_nonempty_bin(maps:get(family, Raw, undefined)), InfFamily]),
-    Architecture = opt_nonempty_bin(maps:get(architecture, Raw, undefined)),
-    Model = opt_nonempty_bin(maps:get(model, Raw, undefined)),
+    {InfArch, InfModel, InfArchName} = classify_tegra_dt(Family, Details),
+    Architecture = first_defined([opt_nonempty_bin(maps:get(architecture, Raw, undefined)), InfArch]),
+    Model = first_defined([opt_nonempty_bin(maps:get(model, Raw, undefined)), InfModel]),
     Kind = pick_known_atom(normalize_kind(maps:get(kind, Raw, unknown)), InfKind),
     MemoryModel = pick_known_atom(normalize_memory_model(maps:get(memory_model, Raw, unknown)), InfMem),
-    Details1 = maybe_tag_nvidia_c2c(Family, Pci, Details),
+    Details1 = maybe_tag_nvidia_arch(maybe_tag_nvidia_c2c(Family, Pci, Details), InfArchName),
 
     RawRoles = normalize_roles(maps:get(roles, Raw, [])),
     Roles =
@@ -551,6 +553,45 @@ maybe_tag_nvidia_c2c(<<"nvidia">>, #{device_id := Did}, Details) when is_integer
         false -> Details
     end;
 maybe_tag_nvidia_c2c(_, _, Details) ->
+    Details.
+
+classify_tegra_dt(<<"nvidia">>, Details) when is_map(Details) ->
+    classify_nvidia_dt_compatible(maps:get(<<"dt.compatible">>, Details, undefined));
+classify_tegra_dt(_, _) ->
+    {undefined, undefined, undefined}.
+
+-spec classify_nvidia_dt_compatible(term()) ->
+    {binary() | undefined, binary() | undefined, binary() | undefined}.
+classify_nvidia_dt_compatible(Compat)
+  when Compat =:= <<"nvidia,gk20a">>;
+       Compat =:= <<"nvidia,tegra124-gk20a">>;
+       Compat =:= <<"nvidia,tegra132-gk20a">> ->
+    {<<"sm_32">>, <<"NVIDIA Tegra Kepler GK20A">>, <<"kepler">>};
+classify_nvidia_dt_compatible(Compat)
+  when Compat =:= <<"nvidia,gm20b">>;
+       Compat =:= <<"nvidia,tegra210-gm20b">> ->
+    {<<"sm_53">>, <<"NVIDIA Tegra Maxwell GM20B">>, <<"maxwell">>};
+classify_nvidia_dt_compatible(Compat)
+  when Compat =:= <<"nvidia,gp10b">>;
+       Compat =:= <<"nvidia,tegra186-gp10b">> ->
+    {<<"sm_62">>, <<"NVIDIA Tegra Pascal GP10B">>, <<"pascal">>};
+classify_nvidia_dt_compatible(Compat)
+  when Compat =:= <<"nvidia,gv11b">>;
+       Compat =:= <<"nvidia,tegra194-gv11b">> ->
+    {<<"sm_72">>, <<"NVIDIA Tegra Volta GV11B">>, <<"volta">>};
+classify_nvidia_dt_compatible(Compat)
+  when Compat =:= <<"nvidia,ga10b">>;
+       Compat =:= <<"nvidia,tegra234-ga10b">> ->
+    {<<"sm_87">>, <<"NVIDIA Tegra Ampere GA10B">>, <<"ampere">>};
+classify_nvidia_dt_compatible(_) ->
+    {undefined, undefined, undefined}.
+
+maybe_tag_nvidia_arch(Details, ArchName) when is_binary(ArchName) ->
+    case maps:is_key(<<"nvidia.architecture">>, Details) of
+        true -> Details;
+        false -> Details#{<<"nvidia.architecture">> => ArchName}
+    end;
+maybe_tag_nvidia_arch(Details, _) ->
     Details.
 
 %% On bare-metal Linux, an Intel iGPU is always root-complex integrated at

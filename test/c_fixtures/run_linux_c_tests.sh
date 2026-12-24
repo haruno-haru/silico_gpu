@@ -373,7 +373,69 @@ erl -noshell -pa "$WORK_DIR/ebin" -eval '
     <<"rt=suspended\n">> = RunCmd(["--dump-devfreq", SocSusp]),
     <<"rt=unreadable\n">> = RunCmd(["--dump-devfreq", SocEnotdir]),
     <<"rt=unreadable\n">> = RunCmd(["--dump-devfreq", SocMulti]),
-    io:format("[c-tests] C NIF vs pure_erlang sysfs fixture parity passed (10 PCI + 5 devfreq)~n"),
+
+    %% Tegra SoC device-tree compatible + normalization parity fixtures
+    TegraSpecs = [
+        {"gk20a", <<"nvidia,gk20a", 0>>, <<"sm_32">>, <<"NVIDIA Tegra Kepler GK20A">>, <<"kepler">>},
+        {"gm20b", <<"nvidia,gm20b", 0>>, <<"sm_53">>, <<"NVIDIA Tegra Maxwell GM20B">>, <<"maxwell">>},
+        {"tegra210_gm20b", <<"nvidia,tegra210-gm20b", 0, "nvidia,gm20b", 0>>, <<"sm_53">>, <<"NVIDIA Tegra Maxwell GM20B">>, <<"maxwell">>},
+        {"gp10b", <<"nvidia,gp10b", 0>>, <<"sm_62">>, <<"NVIDIA Tegra Pascal GP10B">>, <<"pascal">>},
+        {"gv11b", <<"nvidia,gv11b", 0>>, <<"sm_72">>, <<"NVIDIA Tegra Volta GV11B">>, <<"volta">>},
+        {"ga10b", <<"nvidia,ga10b", 0>>, <<"sm_87">>, <<"NVIDIA Tegra Ampere GA10B">>, <<"ampere">>}
+    ],
+    DumpPureDt = fun(Dir) ->
+        case silico_gpu_linux_pure:read_dt_compatible(Dir) of
+            undefined -> <<>>;
+            BinVal -> iolist_to_binary(["dt.compatible=", BinVal, "\n"])
+        end
+    end,
+    lists:foreach(
+        fun({Tag, RawBytes, ExpArch, ExpModel, ExpArchName}) ->
+            Dir = filename:join([FixRoot, "tegra_dt", Tag]),
+            Write(Dir, "of_node/compatible", RawBytes),
+            COut = RunCmd(["--dump-dt", Dir]),
+            POut = DumpPureDt(Dir),
+            case COut =:= POut of
+                true -> ok;
+                false ->
+                    io:format(standard_error, "DT parity mismatch on ~s~nC:~n~s~nPure:~n~s~n", [Dir, COut, POut]),
+                    halt(1)
+            end,
+            <<"dt.compatible=", CompatWithNl/binary>> = COut,
+            Compat = binary:part(CompatWithNl, 0, byte_size(CompatWithNl) - 1),
+            MakeRaw = fun(CVal) ->
+                #{
+                    os => linux, arch => aarch64,
+                    raw_devices => [#{
+                        id => list_to_binary("/sys/devices/platform/17000000." ++ Tag),
+                        name => <<"nvhost-gpu">>, bus => soc, driver => <<"gk20a">>, state => ready,
+                        details => #{<<"linux.subsystem">> => <<"platform">>, <<"dt.compatible">> => CVal}
+                    }]
+                }
+            end,
+            #{devices := [CNorm]} = silico_gpu:normalize_raw(MakeRaw(Compat), nif),
+            #{devices := [PNorm]} = silico_gpu:normalize_raw(MakeRaw(silico_gpu_linux_pure:read_dt_compatible(Dir)), pure_erlang),
+            CNorm = PNorm,
+            ExpArch = maps:get(architecture, CNorm),
+            ExpModel = maps:get(model, CNorm),
+            ExpArchName = maps:get(<<"nvidia.architecture">>, maps:get(details, CNorm))
+        end,
+        TegraSpecs
+    ),
+    DtEmpty = filename:join([FixRoot, "tegra_dt", "empty"]),
+    DtNulLead = filename:join([FixRoot, "tegra_dt", "nul_lead"]),
+    DtMissing = filename:join([FixRoot, "tegra_dt", "missing"]),
+    Write(DtEmpty, "of_node/compatible", <<>>),
+    Write(DtNulLead, "of_node/compatible", <<0, "nvidia,gv11b", 0>>),
+    ok = filelib:ensure_dir(filename:join(DtMissing, "x")),
+    lists:foreach(
+        fun(Dir) ->
+            <<>> = RunCmd(["--dump-dt", Dir]),
+            <<>> = DumpPureDt(Dir)
+        end,
+        [DtEmpty, DtNulLead, DtMissing]
+    ),
+    io:format("[c-tests] C NIF vs pure_erlang sysfs fixture parity passed (10 PCI + 5 devfreq + 9 DT)~n"),
     halt(0).
 '
 

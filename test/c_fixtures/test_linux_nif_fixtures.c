@@ -235,6 +235,14 @@ static int dump_devfreq_dir(const char *dev_dir) {
     return 0;
 }
 
+static int dump_dt_dir(const char *dev_dir) {
+    char compat[256] = "";
+    if (read_dt_compatible(dev_dir, compat, sizeof(compat))) {
+        printf("dt.compatible=%s\n", compat);
+    }
+    return 0;
+}
+
 static void test_d3cold_bridge_walk_and_soc_devfreq(const char *root) {
     /* 1. D3cold fail-closed gate across suspended, transitional, error, empty, NUL, truncated, EACCES. */
     char br[PATH_MAX], gpu[PATH_MAX];
@@ -515,6 +523,45 @@ static void test_d3cold_bridge_walk_and_soc_devfreq(const char *root) {
         assert(map_get_atom(dev, "max_freq_khz")->u.uv == 1000000ULL);
         assert(map_get_atom(dev, "cur_freq_khz")->u.uv == 600000ULL);
         mock_env_destroy(&env);
+    }
+
+    /* Tegra SoC device-tree compatible strings (single, multi-string NUL-delimited, empty, leading NUL). */
+    {
+        struct {
+            const char *name;
+            const char *data;
+            size_t len;
+            int expected_ok;
+            const char *expected_str;
+        } dt_cases[] = {
+            {"gk20a", "nvidia,gk20a\0", 13, 1, "nvidia,gk20a"},
+            {"gm20b", "nvidia,gm20b\0", 13, 1, "nvidia,gm20b"},
+            {"tegra210_gm20b", "nvidia,tegra210-gm20b\0nvidia,gm20b\0", 35, 1, "nvidia,tegra210-gm20b"},
+            {"gp10b", "nvidia,gp10b\0", 13, 1, "nvidia,gp10b"},
+            {"gv11b", "nvidia,gv11b\0", 13, 1, "nvidia,gv11b"},
+            {"ga10b", "nvidia,ga10b\0", 13, 1, "nvidia,ga10b"},
+            {"empty", "", 0, 0, ""},
+            {"nul_lead", "\0nvidia,gv11b\0", 14, 0, ""}
+        };
+        for (size_t i = 0; i < sizeof(dt_cases) / sizeof(dt_cases[0]); i++) {
+            char dt_dir[PATH_MAX];
+            assert(join_path3(dt_dir, sizeof(dt_dir), root, "/tegra_dt/", dt_cases[i].name));
+            write_file_bytes(dt_dir, "of_node/compatible", dt_cases[i].data, dt_cases[i].len);
+            char compat[256] = "sentinel";
+            int ok = read_dt_compatible(dt_dir, compat, sizeof(compat));
+            assert(ok == dt_cases[i].expected_ok);
+            if (ok) {
+                assert(strcmp(compat, dt_cases[i].expected_str) == 0);
+            } else {
+                assert(compat[0] == '\0');
+            }
+        }
+        char missing_dt[PATH_MAX];
+        assert(join_path(missing_dt, sizeof(missing_dt), root, "/tegra_dt/missing"));
+        mkdir_p(missing_dt);
+        char compat[256] = "sentinel";
+        assert(read_dt_compatible(missing_dt, compat, sizeof(compat)) == 0);
+        assert(compat[0] == '\0');
     }
 
     /* KGSL max_gpuclk fallback must obey the same runtime-PM gate as devfreq. */
@@ -970,6 +1017,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && strcmp(argv[1], "--dump-devfreq") == 0) {
         return dump_devfreq_dir(argv[2]);
+    }
+    if (argc == 3 && strcmp(argv[1], "--dump-dt") == 0) {
+        return dump_dt_dir(argv[2]);
     }
 
     const char *root = create_temp_root();

@@ -8,6 +8,7 @@
     resolve_sysfs_realpath/1,
     read_pci_info/1,
     read_devfreq/1,
+    read_dt_compatible/1,
     read_kgsl_max_gpuclk_fallback/3,
     check_nvidia_dev_node_paths/2,
     read_runtime_status_detail/1,

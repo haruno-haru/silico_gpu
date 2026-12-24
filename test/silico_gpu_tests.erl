@@ -2479,6 +2479,161 @@ nvml_enrichment_merge_and_policy_test() ->
     ?assertEqual(72, maps:get(<<"nvml.nvlink_max_links">>, maps:get(details, PreVramDev))),
     ?assertNot(maps:is_key(<<"nvml.nvlink_active_links">>, maps:get(details, PreVramDev))).
 
+tegra_soc_dt_compatible_mapping_test() ->
+    %% 1. Direct Tegra SoC device-tree compatible mapping (Kepler through Ampere + SoC-prefixed aliases).
+    Cases = [
+        {<<"nvidia,gk20a">>, <<"sm_32">>, <<"NVIDIA Tegra Kepler GK20A">>, <<"kepler">>},
+        {<<"nvidia,tegra124-gk20a">>, <<"sm_32">>, <<"NVIDIA Tegra Kepler GK20A">>, <<"kepler">>},
+        {<<"nvidia,tegra132-gk20a">>, <<"sm_32">>, <<"NVIDIA Tegra Kepler GK20A">>, <<"kepler">>},
+        {<<"nvidia,gm20b">>, <<"sm_53">>, <<"NVIDIA Tegra Maxwell GM20B">>, <<"maxwell">>},
+        {<<"nvidia,tegra210-gm20b">>, <<"sm_53">>, <<"NVIDIA Tegra Maxwell GM20B">>, <<"maxwell">>},
+        {<<"nvidia,gp10b">>, <<"sm_62">>, <<"NVIDIA Tegra Pascal GP10B">>, <<"pascal">>},
+        {<<"nvidia,tegra186-gp10b">>, <<"sm_62">>, <<"NVIDIA Tegra Pascal GP10B">>, <<"pascal">>},
+        {<<"nvidia,gv11b">>, <<"sm_72">>, <<"NVIDIA Tegra Volta GV11B">>, <<"volta">>},
+        {<<"nvidia,tegra194-gv11b">>, <<"sm_72">>, <<"NVIDIA Tegra Volta GV11B">>, <<"volta">>},
+        {<<"nvidia,ga10b">>, <<"sm_87">>, <<"NVIDIA Tegra Ampere GA10B">>, <<"ampere">>},
+        {<<"nvidia,tegra234-ga10b">>, <<"sm_87">>, <<"NVIDIA Tegra Ampere GA10B">>, <<"ampere">>}
+    ],
+    lists:foreach(
+        fun({Compat, ExpArch, ExpModel, ExpArchName}) ->
+            ?assertEqual({ExpArch, ExpModel, ExpArchName},
+                         silico_gpu_normalize:classify_nvidia_dt_compatible(Compat)),
+            Snap = silico_gpu:normalize_raw(#{
+                os => linux,
+                arch => aarch64,
+                raw_devices => [#{
+                    id => <<"/sys/devices/platform/17000000.gpu">>,
+                    name => <<"nvhost-gpu">>,
+                    bus => soc,
+                    driver => <<"gk20a">>,
+                    state => ready,
+                    details => #{
+                        <<"linux.subsystem">> => <<"platform">>,
+                        <<"dt.compatible">> => Compat
+                    }
+                }]
+            }, nif),
+            #{devices := [Dev]} = Snap,
+            ?assertEqual(<<"NVIDIA">>, maps:get(vendor, Dev)),
+            ?assertEqual(<<"nvidia">>, maps:get(family, Dev)),
+            ?assertEqual(ExpArch, maps:get(architecture, Dev)),
+            ?assertEqual(ExpModel, maps:get(model, Dev)),
+            ?assertEqual(integrated, maps:get(kind, Dev)),
+            ?assertEqual(soc, maps:get(bus, Dev)),
+            ?assertEqual(unified, maps:get(memory_model, Dev)),
+            ?assertEqual([compute, graphics], maps:get(roles, Dev)),
+            ?assertNot(maps:is_key(vram_bytes, Dev)),
+            Det = maps:get(details, Dev),
+            ?assertEqual(Compat, maps:get(<<"dt.compatible">>, Det)),
+            ?assertEqual(ExpArchName, maps:get(<<"nvidia.architecture">>, Det)),
+            {ok, Txt} = silico_gpu:format_devices(Snap),
+            ExpIdent = iolist_to_binary(["NVIDIA / nvidia (arch=", ExpArch, ", ", ExpModel, ")"]),
+            ?assertNotEqual(nomatch, binary:match(Txt, ExpIdent))
+        end,
+        Cases
+    ),
+
+    %% 2. Firmware-only classification (no explicit vendor/family/driver) still infers NVIDIA Tegra identity.
+    #{devices := [FwOnlyDev]} = silico_gpu:normalize_raw(#{
+        os => linux,
+        arch => aarch64,
+        raw_devices => [#{
+            id => <<"/sys/devices/platform/17000000.gpu">>,
+            name => <<"renderD128">>,
+            bus => soc,
+            state => ready,
+            details => #{<<"dt.compatible">> => <<"nvidia,ga10b">>}
+        }]
+    }, pure_erlang),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, FwOnlyDev)),
+    ?assertEqual(<<"nvidia">>, maps:get(family, FwOnlyDev)),
+    ?assertEqual(<<"sm_87">>, maps:get(architecture, FwOnlyDev)),
+    ?assertEqual(<<"NVIDIA Tegra Ampere GA10B">>, maps:get(model, FwOnlyDev)),
+    ?assertEqual(<<"ampere">>, maps:get(<<"nvidia.architecture">>, maps:get(details, FwOnlyDev))),
+
+    %% 3. Explicit OS-reported architecture/model/nvidia.architecture always take precedence over DT defaults.
+    #{devices := [OverrideDev]} = silico_gpu:normalize_raw(#{
+        os => linux,
+        arch => aarch64,
+        raw_devices => [#{
+            id => <<"/sys/devices/platform/17000000.gpu">>,
+            name => <<"nvhost-gpu">>,
+            vendor => <<"NVIDIA">>,
+            family => <<"nvidia">>,
+            architecture => <<"sm_custom">>,
+            model => <<"Custom Tegra GPU">>,
+            bus => soc,
+            driver => <<"gk20a">>,
+            state => ready,
+            details => #{
+                <<"dt.compatible">> => <<"nvidia,gv11b">>,
+                <<"nvidia.architecture">> => <<"custom">>
+            }
+        }]
+    }, nif),
+    ?assertEqual(<<"sm_custom">>, maps:get(architecture, OverrideDev)),
+    ?assertEqual(<<"Custom Tegra GPU">>, maps:get(model, OverrideDev)),
+    ?assertEqual(<<"custom">>, maps:get(<<"nvidia.architecture">>, maps:get(details, OverrideDev))),
+
+    %% 4. Unknown NVIDIA DT compatible sets vendor/family without guessing architecture or model;
+    %%    non-NVIDIA DT compatibles remain untouched.
+    #{devices := [NonNvidiaDev, UnknownNvDev]} = silico_gpu:normalize_raw(#{
+        os => linux,
+        arch => aarch64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/platform/17000000.nvunknown">>,
+                name => <<"nvhost-gpu">>,
+                bus => soc,
+                state => ready,
+                details => #{<<"dt.compatible">> => <<"nvidia,unknown99">>}
+            },
+            #{
+                id => <<"/sys/devices/platform/16000000.mali">>,
+                name => <<"renderD128">>,
+                bus => soc,
+                driver => <<"panthor">>,
+                state => ready,
+                details => #{<<"dt.compatible">> => <<"arm,mali-valhall-csf">>}
+            }
+        ]
+    }, pure_erlang),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, UnknownNvDev)),
+    ?assertEqual(<<"nvidia">>, maps:get(family, UnknownNvDev)),
+    ?assertNot(maps:is_key(architecture, UnknownNvDev)),
+    ?assertNot(maps:is_key(model, UnknownNvDev)),
+    ?assertNot(maps:is_key(<<"nvidia.architecture">>, maps:get(details, UnknownNvDev))),
+    ?assertEqual(<<"Arm">>, maps:get(vendor, NonNvidiaDev)),
+    ?assertNot(maps:is_key(architecture, NonNvidiaDev)),
+    ?assertNot(maps:is_key(model, NonNvidiaDev)),
+    ?assertNot(maps:is_key(<<"nvidia.architecture">>, maps:get(details, NonNvidiaDev))),
+
+    %% 5. Pure-Erlang sysfs of_node/compatible reader handles NUL-delimited Tegra DT entries cleanly.
+    TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_tegra_dt_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    DirGv11b = filename:join(TmpRoot, "gv11b"),
+    DirGm20b = filename:join(TmpRoot, "gm20b"),
+    DirEmpty = filename:join(TmpRoot, "empty"),
+    DirNulLead = filename:join(TmpRoot, "nul_lead"),
+    DirMissing = filename:join(TmpRoot, "missing"),
+    ok = filelib:ensure_dir(filename:join([DirGv11b, "of_node", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirGm20b, "of_node", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirEmpty, "of_node", "x"])),
+    ok = filelib:ensure_dir(filename:join([DirNulLead, "of_node", "x"])),
+    ok = filelib:ensure_dir(filename:join(DirMissing, "x")),
+    try
+        ok = file:write_file(filename:join([DirGv11b, "of_node", "compatible"]), <<"nvidia,gv11b", 0>>),
+        ok = file:write_file(filename:join([DirGm20b, "of_node", "compatible"]), <<"nvidia,tegra210-gm20b", 0, "nvidia,gm20b", 0>>),
+        ok = file:write_file(filename:join([DirEmpty, "of_node", "compatible"]), <<>>),
+        ok = file:write_file(filename:join([DirNulLead, "of_node", "compatible"]), <<0, "nvidia,gv11b", 0>>),
+        ?assertEqual(<<"nvidia,gv11b">>, silico_gpu_linux_pure:read_dt_compatible(DirGv11b)),
+        ?assertEqual(<<"nvidia,tegra210-gm20b">>, silico_gpu_linux_pure:read_dt_compatible(DirGm20b)),
+        ?assertEqual(undefined, silico_gpu_linux_pure:read_dt_compatible(DirEmpty)),
+        ?assertEqual(undefined, silico_gpu_linux_pure:read_dt_compatible(DirNulLead)),
+        ?assertEqual(undefined, silico_gpu_linux_pure:read_dt_compatible(DirMissing))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
 build_bridge_chain(Root, Count) ->
     HostBus = filename:join(Root, "pci0000:00"),
     {_, Dir32, Dir33} = lists:foldl(
