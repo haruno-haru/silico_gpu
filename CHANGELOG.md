@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.4] - 2026-12-26
+
+### Added
+- Removable / external GPU (`removable`) detection across Linux PCIe/Thunderbolt sysfs and macOS IORegistry with consistent Erlang, Elixir, and Gleam types.
+- Opt-in read-only Vulkan (`vulkan: true` / `SILICO_GPU_VULKAN=1`) and macOS Metal (`metal: true` / `SILICO_GPU_METAL=1`) enrichment probes via dynamic library loading with zero hard link dependencies and deterministic C/BEAM fixture coverage.
+
 ## [0.1.3] - 2026-12-24
 
 ### Added

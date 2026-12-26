@@ -80,7 +80,7 @@ iex> Silico.GPU.probe()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_gpu, "~> 0.1.3"}]
+  [{:silico_gpu, "~> 0.1.4"}]
 end
 ```
 
@@ -101,7 +101,7 @@ json = Jason.encode!(snap)                              # also supports Elixir 1
 
 ```erlang
 %% rebar.config
-{deps, [{silico_gpu, "0.1.3"}]}.
+{deps, [{silico_gpu, "0.1.4"}]}.
 ```
 
 ```erlang
