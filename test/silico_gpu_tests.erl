@@ -108,13 +108,27 @@ strict_option_validation_test() ->
     ?assertMatch({error, {invalid_nvml, <<"yes">>}}, silico_gpu:probe(#{nvml => <<"yes">>})),
     ?assertMatch({error, {invalid_nvml, 1}}, silico_gpu:probe(#{nvml => 1})),
     ?assertMatch({error, {invalid_nvml, "/tmp/custom.so"}}, silico_gpu:probe(#{nvml => "/tmp/custom.so"})),
+    ?assertMatch({error, {invalid_vulkan, <<"yes">>}}, silico_gpu:probe(#{vulkan => <<"yes">>})),
+    ?assertMatch({error, {invalid_vulkan, "/tmp/libvulkan.so"}}, silico_gpu:probe(#{vulkan => "/tmp/libvulkan.so"})),
+    ?assertMatch({error, {invalid_metal, <<"yes">>}}, silico_gpu:probe(#{metal => <<"yes">>})),
+    ?assertMatch({error, {invalid_metal, 1}}, silico_gpu:probe(#{metal => 1})),
     ?assertEqual({error, nvml_requires_nif}, silico_gpu:probe(#{method => pure_erlang, nvml => true})),
     ?assertEqual({error, nvml_requires_nif}, silico_gpu:devices(#{method => pure_erlang, nvml => true})),
     ?assertEqual({error, nvml_requires_nif}, silico_gpu:capabilities(#{method => pure_erlang, nvml => true})),
     ?assertEqual({error, nvml_requires_nif}, silico_gpu:format_devices(#{method => pure_erlang, nvml => true})),
+    ?assertEqual({error, vulkan_requires_nif}, silico_gpu:probe(#{method => pure_erlang, vulkan => true})),
+    ?assertEqual({error, vulkan_requires_nif}, silico_gpu:devices(#{method => pure_erlang, vulkan => true})),
+    ?assertEqual({error, vulkan_requires_nif}, silico_gpu:capabilities(#{method => pure_erlang, vulkan => true})),
+    ?assertEqual({error, vulkan_requires_nif}, silico_gpu:format_devices(#{method => pure_erlang, vulkan => true})),
+    ?assertEqual({error, metal_requires_nif}, silico_gpu:probe(#{method => pure_erlang, metal => true})),
+    ?assertEqual({error, metal_requires_nif}, silico_gpu:devices(#{method => pure_erlang, metal => true})),
+    ?assertEqual({error, metal_requires_nif}, silico_gpu:capabilities(#{method => pure_erlang, metal => true})),
+    ?assertEqual({error, metal_requires_nif}, silico_gpu:format_devices(#{method => pure_erlang, metal => true})),
     case silico_gpu:nif_loaded() of
         false ->
-            ?assertEqual({error, nif_not_loaded}, silico_gpu:probe(#{method => nif, nvml => true}));
+            ?assertEqual({error, nif_not_loaded}, silico_gpu:probe(#{method => nif, nvml => true})),
+            ?assertEqual({error, nif_not_loaded}, silico_gpu:probe(#{method => nif, vulkan => true})),
+            ?assertEqual({error, nif_not_loaded}, silico_gpu:probe(#{method => nif, metal => true}));
         true ->
             ?assertEqual({ok, #{devices => #{}, warnings => []}}, silico_gpu_nif:nvml_query([])),
             ?assertError(badarg, silico_gpu_nif:nvml_query(not_a_list)),
@@ -135,6 +149,15 @@ strict_option_validation_test() ->
                     ?assertEqual(
                         {ok, #{devices => #{}, warnings => [<<"nvml_unavailable:unsupported_os">>]}},
                         silico_gpu_nif:nvml_query([<<"0000:00:00.0">>])
+                    ),
+                    ?assertEqual(
+                        {ok, #{devices => [], warnings => [<<"vulkan_unavailable:unsupported_os">>]}},
+                        silico_gpu_nif:vulkan_query()
+                    );
+                {unix, linux} ->
+                    ?assertEqual(
+                        {ok, #{devices => [], warnings => [<<"metal_unavailable:unsupported_os">>]}},
+                        silico_gpu_nif:metal_query()
                     );
                 _ ->
                     ok
@@ -2632,6 +2655,405 @@ tegra_soc_dt_compatible_mapping_test() ->
         ?assertEqual(undefined, silico_gpu_linux_pure:read_dt_compatible(DirMissing))
     after
         _ = file:del_dir_r(TmpRoot)
+    end.
+
+zero_wake_removable_detection_test() ->
+    %% 1. Linux PCI zero-wake removable detection across direct endpoint, 1-hop & 3-hop
+    %%    Thunderbolt/USB4 bridges, including while D3cold runtime-suspended.
+    TmpRoot = filename:join(tmp_base_dir(), "silico_gpu_rem_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    Br1 = filename:join([TmpRoot, "egpu", "pci0000:00", "0000:00:01.0"]),
+    Gpu1 = filename:join(Br1, "0000:04:00.0"),
+    H3 = filename:join([TmpRoot, "chain", "pci0000:00", "0000:00:02.0"]),
+    H2 = filename:join(H3, "0000:01:00.0"),
+    H1 = filename:join(H2, "0000:02:01.0"),
+    Gpu2 = filename:join(H1, "0000:03:00.0"),
+    ok = filelib:ensure_dir(filename:join([Gpu1, "power", "x"])),
+    ok = filelib:ensure_dir(filename:join([Gpu2, "power", "x"])),
+    try
+        ok = file:write_file(filename:join(Br1, "class"), <<"0x060400\n">>),
+        ok = file:write_file(filename:join(Br1, "removable"), <<"fixed\n">>),
+        ok = file:write_file(filename:join(Gpu1, "vendor"), <<"0x10de\n">>),
+        ok = file:write_file(filename:join(Gpu1, "device"), <<"0x2b85\n">>),
+        ok = file:write_file(filename:join(Gpu1, "removable"), <<"removable\n">>),
+        ok = file:write_file(filename:join([Gpu1, "power", "runtime_status"]), <<"suspended\n">>),
+        ok = file:write_file(filename:join(Gpu1, "current_link_speed"), <<"16.0 GT/s PCIe\n">>),
+
+        {SuspRemPci, _} = silico_gpu_linux_pure:read_pci_info(Gpu1),
+        ?assertEqual(true, maps:get(removable, SuspRemPci)),
+        ?assertNot(maps:is_key(current_link_speed_raw, SuspRemPci)),
+
+        %% Fixed endpoint behind removable upstream bridge while suspended -> still removable=true!
+        ok = file:write_file(filename:join(Br1, "removable"), <<"removable\n">>),
+        ok = file:write_file(filename:join(Gpu1, "removable"), <<"fixed\n">>),
+        ?assertEqual(true, silico_gpu_linux_pure:detect_pci_removable(Gpu1)),
+
+        %% Multi-hop bridge with removable ancestor at hop 2 -> removable=true
+        ok = file:write_file(filename:join(H3, "removable"), <<"fixed\n">>),
+        ok = file:write_file(filename:join(H2, "removable"), <<"removable\n">>),
+        ok = file:write_file(filename:join(H1, "removable"), <<"fixed\n">>),
+        ok = file:write_file(filename:join(Gpu2, "removable"), <<"fixed\n">>),
+        ?assertEqual(true, silico_gpu_linux_pure:detect_pci_removable(Gpu2)),
+
+        %% All fixed -> removable=false
+        ok = file:write_file(filename:join(H2, "removable"), <<"fixed\n">>),
+        ?assertEqual(false, silico_gpu_linux_pure:detect_pci_removable(Gpu2)),
+
+        %% Unknown removable -> undefined (omitted)
+        ok = file:write_file(filename:join(Gpu2, "removable"), <<"unknown\n">>),
+        ?assertEqual(undefined, silico_gpu_linux_pure:detect_pci_removable(Gpu2))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end,
+
+    %% 2. Normalization, capabilities, and formatting for Linux PCI removable & macOS IOPCIExternal.
+    Snap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:01.0/0000:04:00.0">>,
+                name => <<"renderD128">>, bus => pci, driver => <<"amdgpu">>, state => ready,
+                pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#1002, device_id => 16#744c, removable => true},
+                details => #{}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:02.0/0000:05:00.0">>,
+                name => <<"renderD129">>, bus => pci, driver => <<"amdgpu">>, state => ready,
+                pci => #{slot => <<"0000:05:00.0">>, vendor_id => 16#1002, device_id => 16#744c, removable => false},
+                details => #{}
+            }
+        ]
+    }, nif),
+    #{devices := [Egpu, FixedGpu]} = Snap,
+    ?assertEqual(true, maps:get(removable, Egpu)),
+    ?assertEqual(true, maps:get(<<"pci.removable">>, maps:get(details, Egpu))),
+    ?assertNot(maps:is_key(removable, maps:get(pci, Egpu))),
+    ?assertEqual(false, maps:get(removable, FixedGpu)),
+    ?assertEqual(false, maps:get(<<"pci.removable">>, maps:get(details, FixedGpu))),
+    {ok, Caps} = silico_gpu:capabilities(Snap),
+    ?assertEqual(true, maps:get(<<"gpu.has_removable">>, Caps)),
+    {ok, Txt} = silico_gpu:format_devices(Snap),
+    ?assertNotEqual(nomatch, binary:match(Txt, <<"removable=true">>)),
+
+    %% 3. macOS IOPCIExternal=Yes and IOPCIExternal=No parsing parity.
+    MacParents = silico_gpu_darwin_pure:parse_ioreg_gpu_parents(<<
+        "+-o GFX0@0  <class IOPCIDevice, id 0x100000500, registered, matched, active>\n"
+        "  {\n"
+        "    \"vendor-id\" = <02100000>\n"
+        "    \"device-id\" = <4c740000>\n"
+        "    \"IOPCIExternal\" = Yes\n"
+        "  }\n"
+        "+-o GFX1@0  <class IOPCIDevice, id 0x100000600, registered, matched, active>\n"
+        "  {\n"
+        "    \"vendor-id\" = <02100000>\n"
+        "    \"device-id\" = <4c740000>\n"
+        "    \"IOPCIExternal\" = No\n"
+        "  }\n"
+    >>),
+    MacRaw = silico_gpu_darwin_pure:parse_ioreg_accelerators(<<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o Host  <class IOPlatformExpertDevice, id 0x100000101>\n"
+        "    +-o GFX0@0  <class IOPCIDevice, id 0x100000500>\n"
+        "      +-o AMDRadeonX6000  <class AMDRadeonX6000, id 0x100000501>\n"
+        "        {\n"
+        "          \"IOClass\" = \"AMDRadeonX6000\"\n"
+        "          \"IOMatchCategory\" = \"IOAccelerator\"\n"
+        "          \"IOProviderClass\" = \"IOPCIDevice\"\n"
+        "        }\n"
+        "    +-o GFX1@0  <class IOPCIDevice, id 0x100000600>\n"
+        "      +-o AMDRadeonX6000  <class AMDRadeonX6000, id 0x100000601>\n"
+        "        {\n"
+        "          \"IOClass\" = \"AMDRadeonX6000\"\n"
+        "          \"IOMatchCategory\" = \"IOAccelerator\"\n"
+        "          \"IOProviderClass\" = \"IOPCIDevice\"\n"
+        "        }\n"
+    >>, MacParents),
+    #{devices := [MacExt, MacInt]} = silico_gpu:normalize_raw(#{os => macos, arch => x86_64, raw_devices => MacRaw}, pure_erlang),
+    ?assertEqual(true, maps:get(removable, MacExt)),
+    ?assertEqual(true, maps:get(<<"iokit.pci_external">>, maps:get(details, MacExt))),
+    ?assertEqual(16#100000501, maps:get(<<"iokit.registry_id">>, maps:get(details, MacExt))),
+    ?assertEqual(false, maps:get(removable, MacInt)),
+    ?assertEqual(false, maps:get(<<"iokit.pci_external">>, maps:get(details, MacInt))).
+
+vulkan_enrichment_and_capabilities_test() ->
+    NeverCalled = fun() -> error(should_not_query_vulkan) end,
+
+    %% 1. Non-Linux OS and non-ready devices are clean no-ops without calling QueryFn.
+    MacSnap = silico_gpu:normalize_raw(#{
+        os => macos, arch => aarch64,
+        raw_devices => [#{id => <<"IOService:/sgx">>, name => <<"sgx">>, bus => soc, state => ready}]
+    }, nif),
+    ?assertEqual(MacSnap, silico_gpu_vulkan:enrich(MacSnap, true, NeverCalled)),
+
+    UnboundSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{id => <<"/sys/devices/pci/0000:01:00.0">>, name => <<"0000:01:00.0">>, bus => pci, state => unbound}]
+    }, nif),
+    ?assertEqual(UnboundSnap, silico_gpu_vulkan:enrich(UnboundSnap, true, NeverCalled)),
+
+    %% 2. All-suspended ready GPUs must NEVER invoke QueryFn (zero-wake!).
+    SuspOnlySnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{
+            id => <<"/sys/devices/pci0000:00/0000:04:00.0">>, name => <<"renderD128">>,
+            bus => pci, driver => <<"amdgpu">>, state => ready,
+            device_path => <<"/dev/dri/renderD128">>, accessible => true,
+            pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#1002, device_id => 16#164e},
+            details => #{<<"linux.power_runtime_status">> => <<"suspended">>}
+        }]
+    }, nif),
+    SuspRes = silico_gpu_vulkan:enrich(SuspOnlySnap, true, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, SuspRes))),
+    ?assertEqual([<<"vulkan_skipped:0000:04:00.0:suspended">>], maps:get(warnings, maps:get(probe, SuspRes))),
+
+    %% 3. NifAvailable = false records vulkan_unavailable:nif_not_loaded.
+    NoNifRes = silico_gpu_vulkan:enrich(SuspOnlySnap, false, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, NoNifRes))),
+    ?assertEqual([<<"vulkan_unavailable:nif_not_loaded">>], maps:get(warnings, maps:get(probe, NoNifRes))),
+
+    %% 4. Multi-GPU matching (PCI BDF + SoC vendor/family), llvmpipe CPU exclusion, and capabilities projection.
+    MultiSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => aarch64,
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:04:00.0">>, name => <<"renderD128">>,
+                bus => pci, driver => <<"amdgpu">>, state => ready,
+                device_path => <<"/dev/dri/renderD128">>, accessible => true,
+                pci => #{slot => <<"0000:04:00.0">>, vendor_id => 16#1002, device_id => 16#7480},
+                details => #{<<"linux.power_runtime_status">> => <<"active">>}
+            },
+            #{
+                id => <<"/sys/devices/platform/15000000.gpu">>, name => <<"mali0">>,
+                vendor => <<"Arm">>, family => <<"mali">>, bus => soc, driver => <<"mali_kbase">>,
+                state => ready, device_path => <<"/dev/mali0">>, accessible => true,
+                details => #{}
+            },
+            #{
+                id => <<"/sys/devices/platform/16000000.v3d">>, name => <<"renderD129">>,
+                vendor => <<"Broadcom">>, family => <<"videocore">>, bus => soc, driver => <<"v3d">>,
+                state => ready, device_path => <<"/dev/dri/renderD129">>, accessible => true,
+                details => #{}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:09:00.0">>, name => <<"renderD130">>,
+                bus => pci, driver => <<"amdgpu">>, state => ready,
+                device_path => <<"/dev/dri/renderD130">>, accessible => false,
+                pci => #{slot => <<"0000:09:00.0">>, vendor_id => 16#1002, device_id => 16#744c},
+                details => #{<<"linux.power_runtime_status">> => <<"active">>}
+            }
+        ]
+    }, nif),
+
+    %% Default un-enriched capabilities must NOT contain API-specific keys.
+    {ok, BaseCaps} = silico_gpu:capabilities(MultiSnap),
+    ?assertNot(maps:is_key(<<"gpu.apis">>, BaseCaps)),
+    ?assertNot(maps:is_key(<<"gpu.features">>, BaseCaps)),
+    ?assertNot(maps:is_key(<<"gpu.has_ray_query">>, BaseCaps)),
+
+    MockVkQuery = fun() ->
+        {ok, #{
+            warnings => [],
+            devices => [
+                #{
+                    api_version => <<"1.3.274">>, vendor_id => 16#1002, device_id => 16#7480,
+                    device_type => <<"integrated">>, device_name => <<"AMD Radeon Graphics (RADV)">>,
+                    driver_name => <<"radv">>, driver_info => <<"Mesa 24.2.0">>,
+                    pci_domain => 0, pci_bus => 4, pci_device => 0, pci_function => 0,
+                    subgroup_size => 64, min_subgroup_size => 32, max_subgroup_size => 64,
+                    ray_query => true, ray_tracing_pipeline => true, acceleration_structure => true,
+                    bc_compression => true, astc => false, fp16 => true, int64 => true, bda => true,
+                    coop_matrix => false, mesh_shader => true,
+                    max_shared_memory_bytes => 65536, max_push_constant_bytes => 128
+                },
+                #{
+                    api_version => <<"1.3.274">>, vendor_id => 16#13b5, device_id => 16#a8670000,
+                    device_type => <<"integrated">>, device_name => <<"Mali-G710">>,
+                    driver_name => <<"Mali-G710">>, driver_info => <<"v1.0">>,
+                    subgroup_size => 16, min_subgroup_size => 16, max_subgroup_size => 16,
+                    ray_query => true, ray_tracing_pipeline => true, acceleration_structure => true,
+                    bc_compression => true, astc => true, fp16 => true, int64 => true, bda => true,
+                    coop_matrix => true, mesh_shader => false,
+                    max_shared_memory_bytes => 32768, max_push_constant_bytes => 256
+                },
+                #{
+                    api_version => <<"1.3.274">>, vendor_id => 16#14e4, device_id => 16#27120000,
+                    device_type => <<"integrated">>, device_name => <<"V3D 7.1">>,
+                    driver_name => <<"V3DV Mesa">>, driver_info => <<"Mesa 24.2.0">>,
+                    subgroup_size => 16, min_subgroup_size => 16, max_subgroup_size => 16,
+                    ray_query => false, ray_tracing_pipeline => false, acceleration_structure => false,
+                    bc_compression => false, astc => true, fp16 => true, int64 => false, bda => true,
+                    coop_matrix => false, mesh_shader => false,
+                    max_shared_memory_bytes => 32768, max_push_constant_bytes => 256
+                },
+                #{
+                    api_version => <<"1.4.354">>, vendor_id => 16#10005, device_id => 0,
+                    device_type => <<"cpu">>, device_name => <<"llvmpipe">>,
+                    driver_name => <<"llvmpipe">>, ray_query => true, bc_compression => true
+                }
+            ]
+        }}
+    end,
+    VkSnap = silico_gpu_vulkan:enrich(MultiSnap, true, MockVkQuery),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, VkSnap))),
+    ?assertEqual([<<"vulkan_skipped:0000:09:00.0:inaccessible">>], maps:get(warnings, maps:get(probe, VkSnap))),
+    #{devices := [AmdDev, InaccDev, MaliDev, V3dDev]} = VkSnap,
+
+    AmdDet = maps:get(details, AmdDev),
+    ?assertEqual(<<"1.3.274">>, maps:get(<<"vulkan.api_version">>, AmdDet)),
+    ?assertEqual(<<"radv">>, maps:get(<<"vulkan.driver_name">>, AmdDet)),
+    ?assertEqual(32, maps:get(<<"vulkan.min_subgroup_size">>, AmdDet)),
+    ?assertEqual(64, maps:get(<<"vulkan.max_subgroup_size">>, AmdDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.ray_query">>, AmdDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.bc_compression">>, AmdDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.mesh_shader">>, AmdDet)),
+
+    ?assertNot(maps:is_key(<<"vulkan.api_version">>, maps:get(details, InaccDev))),
+
+    MaliDet = maps:get(details, MaliDev),
+    ?assertEqual(16, maps:get(<<"vulkan.subgroup_size">>, MaliDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.ray_query">>, MaliDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.coop_matrix">>, MaliDet)),
+    ?assertEqual(32768, maps:get(<<"vulkan.max_shared_memory_bytes">>, MaliDet)),
+
+    V3dDet = maps:get(details, V3dDev),
+    ?assertEqual(false, maps:get(<<"vulkan.ray_query">>, V3dDet)),
+    ?assertEqual(false, maps:get(<<"vulkan.bc_compression">>, V3dDet)),
+    ?assertEqual(false, maps:get(<<"vulkan.int64">>, V3dDet)),
+    ?assertEqual(true, maps:get(<<"vulkan.astc">>, V3dDet)),
+
+    {ok, VkCaps} = silico_gpu:capabilities(VkSnap),
+    ?assertEqual([<<"vulkan">>], maps:get(<<"gpu.apis">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_ray_query">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_ray_tracing">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_bc_compression">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_fp16">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_int64">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_bda">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_coop_matrix">>, VkCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_mesh_shader">>, VkCaps)),
+    ?assertEqual(16, maps:get(<<"gpu.min_subgroup_size">>, VkCaps)),
+    ?assertEqual(64, maps:get(<<"gpu.max_subgroup_size">>, VkCaps)),
+    ?assert(lists:member(<<"ray_query">>, maps:get(<<"gpu.features">>, VkCaps))),
+    ?assert(lists:member(<<"coop_matrix">>, maps:get(<<"gpu.features">>, VkCaps))),
+
+    %% 5. Query error & busy warning handling.
+    ErrRes = silico_gpu_vulkan:enrich(MultiSnap, true, fun() -> {error, boom} end),
+    ?assert(lists:member(<<"vulkan_unavailable:query_failed">>, maps:get(warnings, maps:get(probe, ErrRes)))).
+
+metal_enrichment_and_capabilities_test() ->
+    NeverCalled = fun() -> error(should_not_query_metal) end,
+
+    %% 1. Non-macOS OS and non-ready devices are clean no-ops.
+    LinuxSnap = silico_gpu:normalize_raw(#{
+        os => linux, arch => x86_64,
+        raw_devices => [#{id => <<"/sys/devices/pci/0000:01:00.0">>, name => <<"renderD128">>, bus => pci, state => ready}]
+    }, nif),
+    ?assertEqual(LinuxSnap, silico_gpu_metal:enrich(LinuxSnap, true, NeverCalled)),
+
+    %% 2. Multi-GPU macOS registry_id matching & capabilities projection.
+    MacSnap = silico_gpu:normalize_raw(#{
+        os => macos, arch => aarch64,
+        raw_devices => [
+            #{
+                id => <<"IOService:/AppleARMPE/sgx@0/AGXAcceleratorG14G">>, name => <<"sgx">>,
+                vendor => <<"Apple">>, family => <<"agx">>, model => <<"Apple M2">>,
+                bus => soc, state => ready,
+                details => #{<<"iokit.class">> => <<"AGXAcceleratorG14G">>, <<"iokit.registry_id">> => 16#100000401}
+            },
+            #{
+                id => <<"IOService:/PCI0/GFX0/AMDRadeonX6000">>, name => <<"GFX0">>,
+                vendor => <<"AMD">>, family => <<"amdgpu">>, bus => pci, state => ready,
+                details => #{<<"iokit.class">> => <<"AMDRadeonX6000">>, <<"iokit.registry_id">> => 16#100000888}
+            }
+        ]
+    }, nif),
+
+    NoNifRes = silico_gpu_metal:enrich(MacSnap, false, NeverCalled),
+    ?assertEqual(false, maps:get(complete, maps:get(probe, NoNifRes))),
+    ?assertEqual([<<"metal_unavailable:nif_not_loaded">>], maps:get(warnings, maps:get(probe, NoNifRes))),
+
+    MockMtlQuery = fun() ->
+        {ok, #{
+            warnings => [],
+            devices => [
+                #{
+                    name => <<"AMD Radeon Pro W6800X">>,
+                    registry_id => 16#100000888,
+                    has_unified_memory => false,
+                    is_low_power => false,
+                    is_removable => true,
+                    supports_raytracing => false,
+                    supports_bc => true,
+                    supports_fp16 => true,
+                    max_threadgroup_memory_bytes => 65536,
+                    recommended_max_working_set_bytes => 34359738368,
+                    gpu_families => [<<"mac2">>, <<"common3">>, <<"metal3">>]
+                },
+                #{
+                    name => <<"Apple M2">>,
+                    registry_id => 16#100000401,
+                    has_unified_memory => true,
+                    is_low_power => false,
+                    is_removable => false,
+                    supports_raytracing => true,
+                    supports_bc => true,
+                    supports_fp16 => true,
+                    max_threadgroup_memory_bytes => 32768,
+                    recommended_max_working_set_bytes => 51539607552,
+                    gpu_families => [<<"apple1">>, <<"apple9">>, <<"common3">>, <<"mac2">>, <<"metal3">>, <<"metal4">>]
+                }
+            ]
+        }}
+    end,
+    MtlSnap = silico_gpu_metal:enrich(MacSnap, true, MockMtlQuery),
+    ?assertEqual(true, maps:get(complete, maps:get(probe, MtlSnap))),
+    ?assertEqual([], maps:get(warnings, maps:get(probe, MtlSnap))),
+    #{devices := [AgxDev, EgpuDev]} = MtlSnap,
+
+    ?assertEqual(false, maps:get(removable, AgxDev)),
+    AgxDet = maps:get(details, AgxDev),
+    ?assertEqual(<<"Apple M2">>, maps:get(<<"metal.name">>, AgxDet)),
+    ?assertEqual(16#100000401, maps:get(<<"metal.registry_id">>, AgxDet)),
+    ?assertEqual(true, maps:get(<<"metal.has_unified_memory">>, AgxDet)),
+    ?assertEqual(true, maps:get(<<"metal.supports_raytracing">>, AgxDet)),
+    ?assertEqual(true, maps:get(<<"metal.supports_bc">>, AgxDet)),
+    ?assertEqual(true, maps:get(<<"metal.supports_fp16">>, AgxDet)),
+    ?assertEqual(32768, maps:get(<<"metal.max_threadgroup_memory_bytes">>, AgxDet)),
+    ?assert(lists:member(<<"metal4">>, maps:get(<<"metal.gpu_families">>, AgxDet))),
+
+    ?assertEqual(true, maps:get(removable, EgpuDev)),
+    ?assertEqual(<<"AMD Radeon Pro W6800X">>, maps:get(model, EgpuDev)),
+    ?assertEqual(true, maps:get(<<"metal.is_removable">>, maps:get(details, EgpuDev))),
+
+    {ok, MtlCaps} = silico_gpu:capabilities(MtlSnap),
+    ?assertEqual([<<"metal">>], maps:get(<<"gpu.apis">>, MtlCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_removable">>, MtlCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_ray_tracing">>, MtlCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_bc_compression">>, MtlCaps)),
+    ?assertEqual(true, maps:get(<<"gpu.has_fp16">>, MtlCaps)),
+    ?assert(lists:member(<<"metal3">>, maps:get(<<"gpu.metal_families">>, MtlCaps))),
+    ?assert(lists:member(<<"metal4">>, maps:get(<<"gpu.metal_families">>, MtlCaps))),
+
+    %% 3. Live macOS Metal probe verification when running on macOS with NIF loaded.
+    case {os:type(), silico_gpu:nif_loaded()} of
+        {{unix, darwin}, true} ->
+            {ok, LiveMtlSnap} = silico_gpu:probe(#{metal => true}),
+            ?assertEqual(true, maps:get(complete, maps:get(probe, LiveMtlSnap))),
+            ?assertEqual([], maps:get(warnings, maps:get(probe, LiveMtlSnap))),
+            case maps:get(devices, LiveMtlSnap) of
+                [LiveDev | _] ->
+                    LDet = maps:get(details, LiveDev),
+                    ?assert(is_binary(maps:get(<<"metal.name">>, LDet))),
+                    ?assert(is_boolean(maps:get(<<"metal.has_unified_memory">>, LDet))),
+                    ?assert(is_boolean(maps:get(<<"metal.supports_raytracing">>, LDet))),
+                    ?assert(is_boolean(maps:get(<<"metal.supports_bc">>, LDet))),
+                    ?assert(is_list(maps:get(<<"metal.gpu_families">>, LDet))),
+                    {ok, LiveCaps} = silico_gpu:capabilities(LiveMtlSnap),
+                    ?assertEqual([<<"metal">>], maps:get(<<"gpu.apis">>, LiveCaps));
+                [] ->
+                    ok
+            end;
+        _ ->
+            ok
     end.
 
 build_bridge_chain(Root, Count) ->

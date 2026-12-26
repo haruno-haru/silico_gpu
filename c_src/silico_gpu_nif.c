@@ -20,13 +20,24 @@
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
-#endif
-
-#if defined(__linux__) && !defined(__ANDROID__) && defined(__LP64__)
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#define SILICO_GPU_HAS_METAL 1
+#define SILICO_GPU_HAS_STATE 1
+#endif
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#define SILICO_GPU_HAS_VULKAN 1
+#define SILICO_GPU_HAS_STATE 1
+#if !defined(__ANDROID__) && defined(__LP64__)
 #define SILICO_GPU_HAS_NVML 1
+#endif
 #endif
 
 /* ---------------- Term Helpers ---------------- */
@@ -386,6 +397,11 @@ static void probe_macos_accelerators(
             *complete = 0;
         }
 
+        uint64_t svc_reg_id = 0;
+        if (IORegistryEntryGetRegistryEntryID(svc, &svc_reg_id) == KERN_SUCCESS && svc_reg_id > 0) {
+            map_put_bin_key(env, &details, "iokit.registry_id", enif_make_uint64(env, svc_reg_id));
+        }
+
         io_name_t cls_name = "";
         char io_class[128] = "";
         CFTypeRef cls_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
@@ -404,6 +420,7 @@ static void probe_macos_accelerators(
         char parent_model[256] = "";
         int parent_has_pci = 0;
         int parent_pci_tunnelled = 0;
+        int parent_pci_external = -1;
         uint64_t parent_vram = 0;
         uint64_t ps_min_khz = 0, ps_max_khz = 0;
         int has_perf_states = 0;
@@ -484,6 +501,15 @@ static void probe_macos_accelerators(
                     parent_pci_tunnelled = 1;
                 }
                 CFRelease(tun_ref);
+            }
+
+            CFTypeRef ext_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("IOPCIExternal"), kCFAllocatorDefault, 0);
+            if (ext_ref) {
+                int ext = 0;
+                if (cf_to_bool(ext_ref, &ext)) {
+                    parent_pci_external = ext ? 1 : 0;
+                }
+                CFRelease(ext_ref);
             }
 
             /* Intel GPUs on macOS are always integrated (shared system RAM), so skip VRAM props. */
@@ -571,6 +597,9 @@ static void probe_macos_accelerators(
         if (ref) CFRelease(ref);
         if (parent_pci_tunnelled) {
             map_put_bin_key(env, &details, "iokit.pci_tunnelled", enif_make_atom(env, "true"));
+        }
+        if (parent_pci_external >= 0) {
+            map_put_bin_key(env, &details, "iokit.pci_external", enif_make_atom(env, parent_pci_external ? "true" : "false"));
         }
 
         ref = IORegistryEntryCreateCFProperty(svc, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0);
@@ -1254,12 +1283,50 @@ static void attach_runtime_status_detail(
     }
 }
 
-static int is_pci_removable(const char *dir) {
+static int read_pci_removable_state(const char *dir) {
     char path[PATH_MAX];
     char sbuf[64];
-    if (!join_path(path, sizeof(path), dir, "/removable")) return 0;
-    if (!read_file_str_ex(path, sbuf, sizeof(sbuf), 1)) return 0;
-    return strcmp(sbuf, "removable") == 0;
+    if (!join_path(path, sizeof(path), dir, "/removable")) return -1;
+    if (!read_file_str_ex(path, sbuf, sizeof(sbuf), 1)) return -1;
+    if (strcmp(sbuf, "removable") == 0) return 1;
+    if (strcmp(sbuf, "fixed") == 0) return 0;
+    return -1;
+}
+
+static int is_pci_removable(const char *dir) {
+    return read_pci_removable_state(dir) == 1;
+}
+
+/* Zero-wake removable/external PCI detection: reads only sysfs `removable` on
+ * the endpoint and upstream PCI BDF bridges up to the host bus root without
+ * touching PCI config space, link attributes, or waking D3cold devices.
+ * Returns 1 if removable/external, 0 if fixed with no removable ancestor, -1 if unknown. */
+static int detect_pci_removable(const char *pci_dir) {
+    int self_state = read_pci_removable_state(pci_dir);
+    if (self_state == 1) return 1;
+
+    char cur[PATH_MAX];
+    if (!copy_str_bounded(cur, sizeof(cur), pci_dir)) return self_state;
+    size_t len = strlen(cur);
+    while (len > 1 && cur[len - 1] == '/') {
+        cur[--len] = '\0';
+    }
+
+    for (unsigned int hops = 0; hops < 32; hops++) {
+        char *slash = strrchr(cur, '/');
+        if (!slash || slash == cur) break;
+        *slash = '\0';
+
+        const char *base = strrchr(cur, '/');
+        base = base ? (base + 1) : cur;
+        if (base[0] == '\0' || is_pci_host_bus_root_name(base) || !is_pci_bdf_name(base)) {
+            break;
+        }
+        if (is_pci_removable(cur)) {
+            return 1;
+        }
+    }
+    return self_state == 0 ? 0 : -1;
 }
 
 static void attach_pci_upstream_ports(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *pci) {
@@ -1350,6 +1417,13 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, int link_reads_
 
     if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 16, &uv))
         map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
+
+    int rem_state = detect_pci_removable(pci_dir);
+    if (rem_state == 1) {
+        map_put(env, &pci, "removable", enif_make_atom(env, "true"));
+    } else if (rem_state == 0) {
+        map_put(env, &pci, "removable", enif_make_atom(env, "false"));
+    }
 
     if (link_reads_safe) {
         if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") &&
@@ -2993,32 +3067,50 @@ typedef struct {
 } NvmlTable;
 
 #define SILICO_NVML_STATE_MAGIC   0x53474E56u /* "SGNV" */
-#define SILICO_NVML_STATE_ABI_VSN 1u
+#define SILICO_NVML_STATE_ABI_VSN 2u
 
-/* Versioned refcounted NIF priv_data shared across hot upgrades of distinct
- * .so images. session_mutex is acquired non-blockingly via pthread_mutex_trylock
- * so contending callers return nvml_unavailable:busy immediately instead of
- * blocking on the session mutex (while the single admitted caller executes
- * synchronous driver calls on a dirty I/O scheduler). load_mutex guards only
- * one-time lazy dlopen/dlsym resolution and NvmlTable publication. */
+#endif /* SILICO_GPU_HAS_NVML */
+
+/* Shared versioned refcounted NIF priv_data preserved across hot upgrades of
+ * distinct .so images. Each optional runtime API (NVML, Vulkan, Metal) has its
+ * own non-blocking session mutex acquired via pthread_mutex_trylock so
+ * contending callers return *_unavailable:busy immediately. */
+#if defined(SILICO_GPU_HAS_STATE)
+
+#if !defined(SILICO_NVML_STATE_MAGIC)
+#define SILICO_NVML_STATE_MAGIC   0x53474E56u /* "SGNV" */
+#define SILICO_NVML_STATE_ABI_VSN 2u
+#endif
+
 typedef struct {
     uint32_t magic;
     uint32_t abi_vsn;
     size_t struct_size;
     _Atomic uint32_t refcount;
+#if defined(SILICO_GPU_HAS_NVML)
     pthread_mutex_t load_mutex;
     pthread_mutex_t session_mutex;
     int loaded;
     NvmlTable table;
-} SilicoNvmlState;
+#endif
+#if defined(SILICO_GPU_HAS_VULKAN)
+    pthread_mutex_t vulkan_session_mutex;
+#endif
+#if defined(SILICO_GPU_HAS_METAL)
+    pthread_mutex_t metal_session_mutex;
+#endif
+} SilicoNifState;
 
-static SilicoNvmlState *silico_nvml_state_create(void) {
-    SilicoNvmlState *st = (SilicoNvmlState *)calloc(1, sizeof(SilicoNvmlState));
+typedef SilicoNifState SilicoNvmlState;
+
+static SilicoNifState *silico_nif_state_create(void) {
+    SilicoNifState *st = (SilicoNifState *)calloc(1, sizeof(SilicoNifState));
     if (!st) return NULL;
     st->magic = SILICO_NVML_STATE_MAGIC;
     st->abi_vsn = SILICO_NVML_STATE_ABI_VSN;
-    st->struct_size = sizeof(SilicoNvmlState);
+    st->struct_size = sizeof(SilicoNifState);
     atomic_init(&st->refcount, 1u);
+#if defined(SILICO_GPU_HAS_NVML)
     if (pthread_mutex_init(&st->load_mutex, NULL) != 0) {
         free(st);
         return NULL;
@@ -3028,21 +3120,52 @@ static SilicoNvmlState *silico_nvml_state_create(void) {
         free(st);
         return NULL;
     }
+#endif
+#if defined(SILICO_GPU_HAS_VULKAN)
+    if (pthread_mutex_init(&st->vulkan_session_mutex, NULL) != 0) {
+#if defined(SILICO_GPU_HAS_NVML)
+        pthread_mutex_destroy(&st->session_mutex);
+        pthread_mutex_destroy(&st->load_mutex);
+#endif
+        free(st);
+        return NULL;
+    }
+#endif
+#if defined(SILICO_GPU_HAS_METAL)
+    if (pthread_mutex_init(&st->metal_session_mutex, NULL) != 0) {
+        free(st);
+        return NULL;
+    }
+#endif
     return st;
 }
 
-static int silico_nvml_state_valid(const SilicoNvmlState *st) {
+static int silico_nif_state_valid(const SilicoNifState *st) {
     return st != NULL &&
            st->magic == SILICO_NVML_STATE_MAGIC &&
            st->abi_vsn == SILICO_NVML_STATE_ABI_VSN &&
-           st->struct_size == sizeof(SilicoNvmlState);
+           st->struct_size == sizeof(SilicoNifState);
 }
+
+#if defined(SILICO_GPU_HAS_NVML)
+static int silico_nvml_state_valid(const SilicoNvmlState *st) {
+    return silico_nif_state_valid(st);
+}
+#endif
 
 _Static_assert(sizeof(void *) == sizeof(void (*)(void)), "POSIX dlsym function pointer size");
 
-static void load_nvml_sym(void *handle, const char *name, void *dst_fn_ptr) {
+static void load_dl_sym(void *handle, const char *name, void *dst_fn_ptr) {
     void *sym = dlsym(handle, name);
     memcpy(dst_fn_ptr, &sym, sizeof(sym));
+}
+
+#endif /* SILICO_GPU_HAS_STATE */
+
+#if defined(SILICO_GPU_HAS_NVML)
+
+static void load_nvml_sym(void *handle, const char *name, void *dst_fn_ptr) {
+    load_dl_sym(handle, name, dst_fn_ptr);
 }
 
 static void format_nvml_rc_name(nvml_rc_t rc, char *buf, size_t cap) {
@@ -3563,6 +3686,922 @@ static ERL_NIF_TERM nif_nvml_query(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
 #endif
 }
 
+/* ---------------- Opt-In Read-Only Linux/Android Vulkan 1.1+ Probe ---------------- */
+
+#if defined(SILICO_GPU_HAS_VULKAN)
+
+#define SG_VK_MAX_PHYSICAL_DEVICES 64u
+#define SG_VK_MAX_EXTENSIONS       4096u
+
+#define SG_VK_SUCCESS                     0
+#define SG_VK_INCOMPLETE                  5
+#define SG_VK_ERROR_OUT_OF_HOST_MEMORY    (-1)
+#define SG_VK_ERROR_INITIALIZATION_FAILED (-3)
+#define SG_VK_ERROR_LAYER_NOT_PRESENT     (-6)
+#define SG_VK_ERROR_EXTENSION_NOT_PRESENT (-7)
+#define SG_VK_ERROR_INCOMPATIBLE_DRIVER   (-9)
+
+#define SG_VK_MAKE_API_VERSION(maj, min, pat) \
+    (((uint32_t)(maj) << 22) | ((uint32_t)(min) << 12) | (uint32_t)(pat))
+#define SG_VK_API_VERSION_1_0 SG_VK_MAKE_API_VERSION(1, 0, 0)
+#define SG_VK_API_VERSION_1_1 SG_VK_MAKE_API_VERSION(1, 1, 0)
+#define SG_VK_API_VERSION_1_2 SG_VK_MAKE_API_VERSION(1, 2, 0)
+#define SG_VK_API_VERSION_1_3 SG_VK_MAKE_API_VERSION(1, 3, 0)
+
+#define SG_VK_STYPE_APPLICATION_INFO                  0
+#define SG_VK_STYPE_INSTANCE_CREATE_INFO              1
+#define SG_VK_STYPE_PHYSICAL_DEVICE_FEATURES_2        1000059000
+#define SG_VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2      1000059001
+#define SG_VK_STYPE_SUBGROUP_PROPERTIES               1000094000
+#define SG_VK_STYPE_DRIVER_PROPERTIES                 1000196000
+#define SG_VK_STYPE_PCI_BUS_INFO_PROPERTIES_EXT       1000212000
+#define SG_VK_STYPE_SUBGROUP_SIZE_CONTROL_PROPERTIES  1000225000
+#define SG_VK_STYPE_SHADER_FLOAT16_INT8_FEATURES      1000082000
+#define SG_VK_STYPE_BUFFER_DEVICE_ADDRESS_FEATURES    1000257000
+#define SG_VK_STYPE_RAY_QUERY_FEATURES_KHR            1000348013
+#define SG_VK_STYPE_RAY_TRACING_PIPELINE_FEATURES_KHR 1000347000
+#define SG_VK_STYPE_ACCEL_STRUCTURE_FEATURES_KHR      1000150013
+#define SG_VK_STYPE_COOPERATIVE_MATRIX_FEATURES_KHR   1000506000
+#define SG_VK_STYPE_MESH_SHADER_FEATURES_EXT          1000328000
+
+typedef int32_t sg_vk_result_t;
+typedef struct sg_vk_instance_s *sg_vk_instance_t;
+typedef struct sg_vk_phys_dev_s *sg_vk_phys_dev_t;
+typedef void (*sg_vk_void_fn)(void);
+
+typedef struct {
+    int32_t sType;
+    const void *pNext;
+    const char *pApplicationName;
+    uint32_t applicationVersion;
+    const char *pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} sg_vk_app_info_t;
+
+typedef struct {
+    int32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    const sg_vk_app_info_t *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char *const *ppEnabledExtensionNames;
+} sg_vk_instance_create_info_t;
+
+typedef struct {
+    char extensionName[256];
+    uint32_t specVersion;
+} sg_vk_ext_props_t;
+
+typedef struct {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char deviceName[256];
+    uint8_t pipelineCacheUUID[16];
+    union {
+        uint64_t align_u64;
+        uint8_t raw[504];
+    } limits;
+    uint32_t sparseProperties[5];
+} sg_vk_phys_props_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    sg_vk_phys_props_t properties;
+} sg_vk_phys_props2_t;
+
+typedef struct {
+    uint32_t features[55];
+} sg_vk_phys_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    sg_vk_phys_feats_t features;
+} sg_vk_phys_feats2_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t subgroupSize;
+    uint32_t supportedStages;
+    uint32_t supportedOperations;
+    uint32_t quadOperationsInAllStages;
+} sg_vk_subgroup_props_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t minSubgroupSize;
+    uint32_t maxSubgroupSize;
+    uint32_t maxComputeWorkgroupSubgroups;
+    uint32_t requiredSubgroupSizeStages;
+} sg_vk_subgroup_size_ctrl_props_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t driverID;
+    char driverName[256];
+    char driverInfo[256];
+    uint8_t conformanceVersion[4];
+} sg_vk_driver_props_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t pciDomain;
+    uint32_t pciBus;
+    uint32_t pciDevice;
+    uint32_t pciFunction;
+} sg_vk_pci_bus_info_props_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t shaderFloat16;
+    uint32_t shaderInt8;
+} sg_vk_float16_int8_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t bufferDeviceAddress;
+    uint32_t bufferDeviceAddressCaptureReplay;
+    uint32_t bufferDeviceAddressMultiDevice;
+} sg_vk_bda_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t rayQuery;
+} sg_vk_ray_query_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t rayTracingPipeline;
+    uint32_t rayTracingPipelineShaderGroupHandleCaptureReplay;
+    uint32_t rayTracingPipelineShaderGroupHandleCaptureReplayMixed;
+    uint32_t rayTracingPipelineTraceRaysIndirect;
+    uint32_t rayTraversalPrimitiveCulling;
+} sg_vk_rt_pipeline_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t accelerationStructure;
+    uint32_t accelerationStructureCaptureReplay;
+    uint32_t accelerationStructureIndirectBuild;
+    uint32_t accelerationStructureHostCommands;
+    uint32_t descriptorBindingAccelerationStructureUpdateAfterBind;
+} sg_vk_accel_struct_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t cooperativeMatrix;
+    uint32_t cooperativeMatrixRobustBufferAccess;
+} sg_vk_coop_matrix_feats_t;
+
+typedef struct {
+    int32_t sType;
+    void *pNext;
+    uint32_t taskShader;
+    uint32_t meshShader;
+    uint32_t multiviewMeshShader;
+    uint32_t primitiveFragmentShadingRateMeshShader;
+    uint32_t meshShaderQueries;
+} sg_vk_mesh_shader_feats_t;
+
+#if defined(__LP64__)
+_Static_assert(sizeof(sg_vk_app_info_t) == 48, "VkApplicationInfo LP64 size");
+_Static_assert(offsetof(sg_vk_app_info_t, apiVersion) == 44, "VkApplicationInfo.apiVersion offset");
+_Static_assert(sizeof(sg_vk_instance_create_info_t) == 64, "VkInstanceCreateInfo LP64 size");
+_Static_assert(sizeof(sg_vk_ext_props_t) == 260, "VkExtensionProperties size");
+_Static_assert(sizeof(sg_vk_phys_props_t) == 824, "VkPhysicalDeviceProperties LP64 size");
+_Static_assert(offsetof(sg_vk_phys_props_t, limits) == 296, "VkPhysicalDeviceProperties.limits offset");
+_Static_assert(sizeof(sg_vk_phys_props2_t) == 840, "VkPhysicalDeviceProperties2 LP64 size");
+_Static_assert(offsetof(sg_vk_phys_props2_t, properties) == 16, "VkPhysicalDeviceProperties2.properties offset");
+_Static_assert(sizeof(sg_vk_phys_feats_t) == 220, "VkPhysicalDeviceFeatures size");
+_Static_assert(sizeof(sg_vk_phys_feats2_t) == 240, "VkPhysicalDeviceFeatures2 LP64 size");
+_Static_assert(offsetof(sg_vk_phys_feats2_t, features) == 16, "VkPhysicalDeviceFeatures2.features offset");
+_Static_assert(sizeof(sg_vk_subgroup_props_t) == 32, "VkPhysicalDeviceSubgroupProperties LP64 size");
+_Static_assert(sizeof(sg_vk_subgroup_size_ctrl_props_t) == 32, "VkPhysicalDeviceSubgroupSizeControlProperties LP64 size");
+_Static_assert(sizeof(sg_vk_driver_props_t) == 536, "VkPhysicalDeviceDriverProperties LP64 size");
+_Static_assert(offsetof(sg_vk_driver_props_t, driverName) == 20, "VkPhysicalDeviceDriverProperties.driverName offset");
+_Static_assert(offsetof(sg_vk_driver_props_t, driverInfo) == 276, "VkPhysicalDeviceDriverProperties.driverInfo offset");
+_Static_assert(sizeof(sg_vk_pci_bus_info_props_t) == 32, "VkPhysicalDevicePCIBusInfoPropertiesEXT LP64 size");
+_Static_assert(sizeof(sg_vk_float16_int8_feats_t) == 24, "VkPhysicalDeviceShaderFloat16Int8Features LP64 size");
+_Static_assert(sizeof(sg_vk_bda_feats_t) == 32, "VkPhysicalDeviceBufferDeviceAddressFeatures LP64 size");
+_Static_assert(sizeof(sg_vk_ray_query_feats_t) == 24, "VkPhysicalDeviceRayQueryFeaturesKHR LP64 size");
+_Static_assert(sizeof(sg_vk_rt_pipeline_feats_t) == 40, "VkPhysicalDeviceRayTracingPipelineFeaturesKHR LP64 size");
+_Static_assert(sizeof(sg_vk_accel_struct_feats_t) == 40, "VkPhysicalDeviceAccelerationStructureFeaturesKHR LP64 size");
+_Static_assert(sizeof(sg_vk_coop_matrix_feats_t) == 24, "VkPhysicalDeviceCooperativeMatrixFeaturesKHR LP64 size");
+_Static_assert(sizeof(sg_vk_mesh_shader_feats_t) == 40, "VkPhysicalDeviceMeshShaderFeaturesEXT LP64 size");
+_Static_assert(offsetof(sg_vk_mesh_shader_feats_t, meshShader) == 20, "VkPhysicalDeviceMeshShaderFeaturesEXT.meshShader offset");
+#endif
+
+#define SG_VK_LIMIT_OFF_MAX_PUSH_CONSTANTS_SIZE      32u
+#define SG_VK_LIMIT_OFF_MAX_COMPUTE_SHARED_MEM_SIZE  216u
+#define SG_VK_FEAT_IDX_TEXTURE_COMPRESSION_ASTC_LDR  21u
+#define SG_VK_FEAT_IDX_TEXTURE_COMPRESSION_BC        22u
+#define SG_VK_FEAT_IDX_SHADER_INT64                  40u
+
+typedef sg_vk_void_fn (*sg_vk_get_instance_proc_addr_fn)(sg_vk_instance_t, const char *);
+typedef sg_vk_result_t (*sg_vk_enumerate_instance_version_fn)(uint32_t *);
+typedef sg_vk_result_t (*sg_vk_create_instance_fn)(const sg_vk_instance_create_info_t *, const void *, sg_vk_instance_t *);
+typedef void (*sg_vk_destroy_instance_fn)(sg_vk_instance_t, const void *);
+typedef sg_vk_result_t (*sg_vk_enumerate_phys_devs_fn)(sg_vk_instance_t, uint32_t *, sg_vk_phys_dev_t *);
+typedef void (*sg_vk_get_phys_props_fn)(sg_vk_phys_dev_t, sg_vk_phys_props_t *);
+typedef void (*sg_vk_get_phys_feats_fn)(sg_vk_phys_dev_t, sg_vk_phys_feats_t *);
+typedef void (*sg_vk_get_phys_props2_fn)(sg_vk_phys_dev_t, sg_vk_phys_props2_t *);
+typedef void (*sg_vk_get_phys_feats2_fn)(sg_vk_phys_dev_t, sg_vk_phys_feats2_t *);
+typedef sg_vk_result_t (*sg_vk_enum_dev_exts_fn)(sg_vk_phys_dev_t, const char *, uint32_t *, sg_vk_ext_props_t *);
+
+static void load_vk_proc(
+    sg_vk_get_instance_proc_addr_fn get_proc,
+    sg_vk_instance_t inst,
+    const char *name,
+    void *dst_fn_ptr
+) {
+    sg_vk_void_fn fn = get_proc(inst, name);
+    memcpy(dst_fn_ptr, &fn, sizeof(fn));
+}
+
+static const char *vk_device_type_str(uint32_t dtype) {
+    switch (dtype) {
+        case 1u: return "integrated";
+        case 2u: return "discrete";
+        case 3u: return "virtual";
+        case 4u: return "cpu";
+        default: return "other";
+    }
+}
+
+static void format_vk_rc_name(sg_vk_result_t rc, char *buf, size_t cap) {
+    switch (rc) {
+        case SG_VK_ERROR_OUT_OF_HOST_MEMORY: snprintf(buf, cap, "out_of_host_memory"); break;
+        case SG_VK_ERROR_INITIALIZATION_FAILED: snprintf(buf, cap, "initialization_failed"); break;
+        case SG_VK_ERROR_LAYER_NOT_PRESENT: snprintf(buf, cap, "layer_not_present"); break;
+        case SG_VK_ERROR_EXTENSION_NOT_PRESENT: snprintf(buf, cap, "extension_not_present"); break;
+        case SG_VK_ERROR_INCOMPATIBLE_DRIVER: snprintf(buf, cap, "incompatible_driver"); break;
+        default: snprintf(buf, cap, "error_%d", (int)rc); break;
+    }
+}
+
+static size_t bounded_cstr_len(const char *s, size_t cap) {
+    size_t n = 0;
+    while (n < cap && s[n] != '\0') n++;
+    return n;
+}
+
+static ERL_NIF_TERM query_vulkan_physical_device(
+    ErlNifEnv *env,
+    sg_vk_phys_dev_t pdev,
+    sg_vk_get_phys_props_fn get_props,
+    sg_vk_get_phys_feats_fn get_feats,
+    sg_vk_get_phys_props2_fn get_props2,
+    sg_vk_get_phys_feats2_fn get_feats2,
+    sg_vk_enum_dev_exts_fn enum_exts
+) {
+    sg_vk_phys_props_t base_props;
+    memset(&base_props, 0, sizeof(base_props));
+    get_props(pdev, &base_props);
+
+    sg_vk_phys_feats_t base_feats;
+    memset(&base_feats, 0, sizeof(base_feats));
+    get_feats(pdev, &base_feats);
+
+    uint32_t api_ver = base_props.apiVersion;
+    uint32_t api_maj = (api_ver >> 22) & 0x7fu;
+    uint32_t api_min = (api_ver >> 12) & 0x3ffu;
+    uint32_t api_pat = api_ver & 0xfffu;
+
+    int has_pci_bus_info = 0;
+    int has_driver_props = (api_ver >= SG_VK_API_VERSION_1_2);
+    int has_subgroup_size_ctrl = (api_ver >= SG_VK_API_VERSION_1_3);
+    int has_fp16_int8 = (api_ver >= SG_VK_API_VERSION_1_2);
+    int has_bda = (api_ver >= SG_VK_API_VERSION_1_2);
+    int has_ray_query = 0;
+    int has_rt_pipeline = 0;
+    int has_accel_struct = 0;
+    int has_coop_matrix = 0;
+    int has_mesh_shader = 0;
+
+    if (enum_exts) {
+        uint32_t ext_cnt = 0;
+        if (enum_exts(pdev, NULL, &ext_cnt, NULL) == SG_VK_SUCCESS && ext_cnt > 0) {
+            if (ext_cnt > SG_VK_MAX_EXTENSIONS) ext_cnt = SG_VK_MAX_EXTENSIONS;
+            sg_vk_ext_props_t *exts = (sg_vk_ext_props_t *)calloc(ext_cnt, sizeof(sg_vk_ext_props_t));
+            if (exts) {
+                sg_vk_result_t erc = enum_exts(pdev, NULL, &ext_cnt, exts);
+                if (erc == SG_VK_SUCCESS || erc == SG_VK_INCOMPLETE) {
+                    for (uint32_t i = 0; i < ext_cnt; i++) {
+                        exts[i].extensionName[255] = '\0';
+                        const char *en = exts[i].extensionName;
+                        if (strcmp(en, "VK_EXT_pci_bus_info") == 0) has_pci_bus_info = 1;
+                        else if (strcmp(en, "VK_KHR_driver_properties") == 0) has_driver_props = 1;
+                        else if (strcmp(en, "VK_EXT_subgroup_size_control") == 0) has_subgroup_size_ctrl = 1;
+                        else if (strcmp(en, "VK_KHR_shader_float16_int8") == 0) has_fp16_int8 = 1;
+                        else if (strcmp(en, "VK_KHR_buffer_device_address") == 0) has_bda = 1;
+                        else if (strcmp(en, "VK_KHR_ray_query") == 0) has_ray_query = 1;
+                        else if (strcmp(en, "VK_KHR_ray_tracing_pipeline") == 0) has_rt_pipeline = 1;
+                        else if (strcmp(en, "VK_KHR_acceleration_structure") == 0) has_accel_struct = 1;
+                        else if (strcmp(en, "VK_KHR_cooperative_matrix") == 0) has_coop_matrix = 1;
+                        else if (strcmp(en, "VK_EXT_mesh_shader") == 0) has_mesh_shader = 1;
+                    }
+                }
+                free(exts);
+            }
+        }
+    }
+
+    sg_vk_subgroup_props_t sub_props;
+    memset(&sub_props, 0, sizeof(sub_props));
+    sg_vk_subgroup_size_ctrl_props_t sub_ctrl_props;
+    memset(&sub_ctrl_props, 0, sizeof(sub_ctrl_props));
+    sg_vk_driver_props_t drv_props;
+    memset(&drv_props, 0, sizeof(drv_props));
+    sg_vk_pci_bus_info_props_t pci_props;
+    memset(&pci_props, 0, sizeof(pci_props));
+
+    int queried_props2 = 0;
+    if (get_props2 && api_ver >= SG_VK_API_VERSION_1_1) {
+        sg_vk_phys_props2_t props2;
+        memset(&props2, 0, sizeof(props2));
+        props2.sType = SG_VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        void *pnext = NULL;
+
+        sub_props.sType = SG_VK_STYPE_SUBGROUP_PROPERTIES;
+        sub_props.pNext = pnext;
+        pnext = &sub_props;
+
+        if (has_subgroup_size_ctrl) {
+            sub_ctrl_props.sType = SG_VK_STYPE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+            sub_ctrl_props.pNext = pnext;
+            pnext = &sub_ctrl_props;
+        }
+        if (has_driver_props) {
+            drv_props.sType = SG_VK_STYPE_DRIVER_PROPERTIES;
+            drv_props.pNext = pnext;
+            pnext = &drv_props;
+        }
+        if (has_pci_bus_info) {
+            pci_props.sType = SG_VK_STYPE_PCI_BUS_INFO_PROPERTIES_EXT;
+            pci_props.pNext = pnext;
+            pnext = &pci_props;
+        }
+        props2.pNext = pnext;
+        get_props2(pdev, &props2);
+        queried_props2 = 1;
+    }
+
+    sg_vk_float16_int8_feats_t fp16_feats;
+    memset(&fp16_feats, 0, sizeof(fp16_feats));
+    sg_vk_bda_feats_t bda_feats;
+    memset(&bda_feats, 0, sizeof(bda_feats));
+    sg_vk_ray_query_feats_t rq_feats;
+    memset(&rq_feats, 0, sizeof(rq_feats));
+    sg_vk_rt_pipeline_feats_t rtp_feats;
+    memset(&rtp_feats, 0, sizeof(rtp_feats));
+    sg_vk_accel_struct_feats_t as_feats;
+    memset(&as_feats, 0, sizeof(as_feats));
+    sg_vk_coop_matrix_feats_t cm_feats;
+    memset(&cm_feats, 0, sizeof(cm_feats));
+    sg_vk_mesh_shader_feats_t ms_feats;
+    memset(&ms_feats, 0, sizeof(ms_feats));
+
+    if (get_feats2 && api_ver >= SG_VK_API_VERSION_1_1) {
+        sg_vk_phys_feats2_t feats2;
+        memset(&feats2, 0, sizeof(feats2));
+        feats2.sType = SG_VK_STYPE_PHYSICAL_DEVICE_FEATURES_2;
+        void *pnext = NULL;
+
+        if (has_fp16_int8) {
+            fp16_feats.sType = SG_VK_STYPE_SHADER_FLOAT16_INT8_FEATURES;
+            fp16_feats.pNext = pnext;
+            pnext = &fp16_feats;
+        }
+        if (has_bda) {
+            bda_feats.sType = SG_VK_STYPE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            bda_feats.pNext = pnext;
+            pnext = &bda_feats;
+        }
+        if (has_ray_query) {
+            rq_feats.sType = SG_VK_STYPE_RAY_QUERY_FEATURES_KHR;
+            rq_feats.pNext = pnext;
+            pnext = &rq_feats;
+        }
+        if (has_rt_pipeline) {
+            rtp_feats.sType = SG_VK_STYPE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+            rtp_feats.pNext = pnext;
+            pnext = &rtp_feats;
+        }
+        if (has_accel_struct) {
+            as_feats.sType = SG_VK_STYPE_ACCEL_STRUCTURE_FEATURES_KHR;
+            as_feats.pNext = pnext;
+            pnext = &as_feats;
+        }
+        if (has_coop_matrix) {
+            cm_feats.sType = SG_VK_STYPE_COOPERATIVE_MATRIX_FEATURES_KHR;
+            cm_feats.pNext = pnext;
+            pnext = &cm_feats;
+        }
+        if (has_mesh_shader) {
+            ms_feats.sType = SG_VK_STYPE_MESH_SHADER_FEATURES_EXT;
+            ms_feats.pNext = pnext;
+            pnext = &ms_feats;
+        }
+        feats2.pNext = pnext;
+        get_feats2(pdev, &feats2);
+    }
+
+    ERL_NIF_TERM info = enif_make_new_map(env);
+
+    char ver_buf[32];
+    snprintf(ver_buf, sizeof(ver_buf), "%u.%u.%u", api_maj, api_min, api_pat);
+    map_put(env, &info, "api_version", make_bin(env, ver_buf));
+    map_put(env, &info, "vendor_id", enif_make_uint(env, base_props.vendorID));
+    map_put(env, &info, "device_id", enif_make_uint(env, base_props.deviceID));
+    map_put(env, &info, "device_type", make_bin(env, vk_device_type_str(base_props.deviceType)));
+
+    size_t dname_len = bounded_cstr_len(base_props.deviceName, sizeof(base_props.deviceName));
+    if (dname_len > 0) {
+        map_put(env, &info, "device_name", make_bin_len(env, base_props.deviceName, dname_len));
+    }
+
+    if (queried_props2 && has_driver_props) {
+        size_t dn_len = bounded_cstr_len(drv_props.driverName, sizeof(drv_props.driverName));
+        if (dn_len > 0) {
+            map_put(env, &info, "driver_name", make_bin_len(env, drv_props.driverName, dn_len));
+        }
+        size_t di_len = bounded_cstr_len(drv_props.driverInfo, sizeof(drv_props.driverInfo));
+        if (di_len > 0) {
+            map_put(env, &info, "driver_info", make_bin_len(env, drv_props.driverInfo, di_len));
+        }
+    }
+
+    if (queried_props2 && has_pci_bus_info) {
+        map_put(env, &info, "pci_domain", enif_make_uint(env, pci_props.pciDomain));
+        map_put(env, &info, "pci_bus", enif_make_uint(env, pci_props.pciBus));
+        map_put(env, &info, "pci_device", enif_make_uint(env, pci_props.pciDevice));
+        map_put(env, &info, "pci_function", enif_make_uint(env, pci_props.pciFunction));
+    }
+
+    if (queried_props2 && sub_props.subgroupSize > 0) {
+        map_put(env, &info, "subgroup_size", enif_make_uint(env, sub_props.subgroupSize));
+    }
+    if (queried_props2 && has_subgroup_size_ctrl) {
+        if (sub_ctrl_props.minSubgroupSize > 0) {
+            map_put(env, &info, "min_subgroup_size", enif_make_uint(env, sub_ctrl_props.minSubgroupSize));
+        }
+        if (sub_ctrl_props.maxSubgroupSize > 0) {
+            map_put(env, &info, "max_subgroup_size", enif_make_uint(env, sub_ctrl_props.maxSubgroupSize));
+        }
+    }
+
+    int bc_ok = base_feats.features[SG_VK_FEAT_IDX_TEXTURE_COMPRESSION_BC] != 0;
+    int astc_ok = base_feats.features[SG_VK_FEAT_IDX_TEXTURE_COMPRESSION_ASTC_LDR] != 0;
+    int int64_ok = base_feats.features[SG_VK_FEAT_IDX_SHADER_INT64] != 0;
+    int fp16_ok = has_fp16_int8 && fp16_feats.shaderFloat16 != 0;
+    int bda_ok = has_bda && bda_feats.bufferDeviceAddress != 0;
+    int rq_ok = has_ray_query && rq_feats.rayQuery != 0;
+    int rtp_ok = has_rt_pipeline && rtp_feats.rayTracingPipeline != 0;
+    int as_ok = has_accel_struct && as_feats.accelerationStructure != 0;
+    int cm_ok = has_coop_matrix && cm_feats.cooperativeMatrix != 0;
+    int ms_ok = has_mesh_shader && ms_feats.meshShader != 0;
+
+    map_put(env, &info, "ray_query", enif_make_atom(env, rq_ok ? "true" : "false"));
+    map_put(env, &info, "ray_tracing_pipeline", enif_make_atom(env, rtp_ok ? "true" : "false"));
+    map_put(env, &info, "acceleration_structure", enif_make_atom(env, as_ok ? "true" : "false"));
+    map_put(env, &info, "bc_compression", enif_make_atom(env, bc_ok ? "true" : "false"));
+    map_put(env, &info, "astc", enif_make_atom(env, astc_ok ? "true" : "false"));
+    map_put(env, &info, "fp16", enif_make_atom(env, fp16_ok ? "true" : "false"));
+    map_put(env, &info, "int64", enif_make_atom(env, int64_ok ? "true" : "false"));
+    map_put(env, &info, "bda", enif_make_atom(env, bda_ok ? "true" : "false"));
+    map_put(env, &info, "coop_matrix", enif_make_atom(env, cm_ok ? "true" : "false"));
+    map_put(env, &info, "mesh_shader", enif_make_atom(env, ms_ok ? "true" : "false"));
+
+    uint32_t max_shared = 0;
+    uint32_t max_push = 0;
+    memcpy(&max_shared, base_props.limits.raw + SG_VK_LIMIT_OFF_MAX_COMPUTE_SHARED_MEM_SIZE, sizeof(max_shared));
+    memcpy(&max_push, base_props.limits.raw + SG_VK_LIMIT_OFF_MAX_PUSH_CONSTANTS_SIZE, sizeof(max_push));
+    if (max_shared > 0) {
+        map_put(env, &info, "max_shared_memory_bytes", enif_make_uint(env, max_shared));
+    }
+    if (max_push > 0) {
+        map_put(env, &info, "max_push_constant_bytes", enif_make_uint(env, max_push));
+    }
+
+    return info;
+}
+
+#endif /* SILICO_GPU_HAS_VULKAN */
+
+static ERL_NIF_TERM nif_vulkan_query(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
+    if (argc != 0) return enif_make_badarg(env);
+
+    ERL_NIF_TERM result = enif_make_new_map(env);
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+
+#if defined(SILICO_GPU_HAS_VULKAN)
+    SilicoNifState *state = (SilicoNifState *)enif_priv_data(env);
+    if (!silico_nif_state_valid(state)) {
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:not_initialized"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    if (pthread_mutex_trylock(&state->vulkan_session_mutex) != 0) {
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:busy"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    void *vk_handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!vk_handle) {
+        pthread_mutex_unlock(&state->vulkan_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:dlopen_failed"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    sg_vk_get_instance_proc_addr_fn get_proc = NULL;
+    load_dl_sym(vk_handle, "vkGetInstanceProcAddr", &get_proc);
+    if (!get_proc) {
+        dlclose(vk_handle);
+        pthread_mutex_unlock(&state->vulkan_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:abi_mismatch"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    sg_vk_create_instance_fn create_inst = NULL;
+    sg_vk_enumerate_instance_version_fn enum_ver = NULL;
+    load_vk_proc(get_proc, NULL, "vkCreateInstance", &create_inst);
+    load_vk_proc(get_proc, NULL, "vkEnumerateInstanceVersion", &enum_ver);
+    if (!create_inst) {
+        dlclose(vk_handle);
+        pthread_mutex_unlock(&state->vulkan_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:abi_mismatch"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    uint32_t inst_api = SG_VK_API_VERSION_1_0;
+    if (enum_ver) {
+        uint32_t loader_ver = 0;
+        if (enum_ver(&loader_ver) == SG_VK_SUCCESS && loader_ver >= SG_VK_API_VERSION_1_1) {
+            inst_api = (loader_ver > SG_VK_API_VERSION_1_3) ? SG_VK_API_VERSION_1_3 : loader_ver;
+        }
+    }
+
+    sg_vk_app_info_t app_info;
+    memset(&app_info, 0, sizeof(app_info));
+    app_info.sType = SG_VK_STYPE_APPLICATION_INFO;
+    app_info.pApplicationName = "silico_gpu";
+    app_info.applicationVersion = 1;
+    app_info.apiVersion = inst_api;
+
+    sg_vk_instance_create_info_t create_info;
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.sType = SG_VK_STYPE_INSTANCE_CREATE_INFO;
+    create_info.pApplicationInfo = &app_info;
+
+    sg_vk_instance_t inst = NULL;
+    sg_vk_result_t irc = create_inst(&create_info, NULL, &inst);
+    if (irc != SG_VK_SUCCESS || !inst) {
+        dlclose(vk_handle);
+        pthread_mutex_unlock(&state->vulkan_session_mutex);
+        char rc_name[48];
+        char wbuf[96];
+        format_vk_rc_name(irc, rc_name, sizeof(rc_name));
+        snprintf(wbuf, sizeof(wbuf), "vulkan_init_failed:%.47s", rc_name);
+        warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    sg_vk_destroy_instance_fn destroy_inst = NULL;
+    sg_vk_enumerate_phys_devs_fn enum_phys = NULL;
+    sg_vk_get_phys_props_fn get_props = NULL;
+    sg_vk_get_phys_feats_fn get_feats = NULL;
+    sg_vk_get_phys_props2_fn get_props2 = NULL;
+    sg_vk_get_phys_feats2_fn get_feats2 = NULL;
+    sg_vk_enum_dev_exts_fn enum_exts = NULL;
+
+    load_vk_proc(get_proc, inst, "vkDestroyInstance", &destroy_inst);
+    load_vk_proc(get_proc, inst, "vkEnumeratePhysicalDevices", &enum_phys);
+    load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceProperties", &get_props);
+    load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceFeatures", &get_feats);
+    load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceProperties2", &get_props2);
+    if (!get_props2) load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceProperties2KHR", &get_props2);
+    load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceFeatures2", &get_feats2);
+    if (!get_feats2) load_vk_proc(get_proc, inst, "vkGetPhysicalDeviceFeatures2KHR", &get_feats2);
+    load_vk_proc(get_proc, inst, "vkEnumerateDeviceExtensionProperties", &enum_exts);
+
+    if (!enum_phys || !get_props || !get_feats) {
+        if (destroy_inst) destroy_inst(inst, NULL);
+        dlclose(vk_handle);
+        pthread_mutex_unlock(&state->vulkan_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:abi_mismatch"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    uint32_t dev_cnt = 0;
+    sg_vk_result_t erc = enum_phys(inst, &dev_cnt, NULL);
+    if (erc == SG_VK_SUCCESS && dev_cnt > 0) {
+        if (dev_cnt > SG_VK_MAX_PHYSICAL_DEVICES) dev_cnt = SG_VK_MAX_PHYSICAL_DEVICES;
+        sg_vk_phys_dev_t phys[SG_VK_MAX_PHYSICAL_DEVICES];
+        memset(phys, 0, sizeof(phys));
+        erc = enum_phys(inst, &dev_cnt, phys);
+        if (erc == SG_VK_SUCCESS || erc == SG_VK_INCOMPLETE) {
+            ERL_NIF_TERM dev_terms[SG_VK_MAX_PHYSICAL_DEVICES];
+            unsigned int out_cnt = 0;
+            for (uint32_t i = 0; i < dev_cnt && out_cnt < SG_VK_MAX_PHYSICAL_DEVICES; i++) {
+                if (!phys[i]) continue;
+                dev_terms[out_cnt++] = query_vulkan_physical_device(
+                    env, phys[i], get_props, get_feats, get_props2, get_feats2, enum_exts
+                );
+            }
+            devices = enif_make_list_from_array(env, dev_terms, out_cnt);
+        } else {
+            char rc_name[48];
+            char wbuf[96];
+            format_vk_rc_name(erc, rc_name, sizeof(rc_name));
+            snprintf(wbuf, sizeof(wbuf), "vulkan_enumerate_failed:%.47s", rc_name);
+            warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+        }
+    } else if (erc != SG_VK_SUCCESS) {
+        char rc_name[48];
+        char wbuf[96];
+        format_vk_rc_name(erc, rc_name, sizeof(rc_name));
+        snprintf(wbuf, sizeof(wbuf), "vulkan_enumerate_failed:%.47s", rc_name);
+        warnings = enif_make_list_cell(env, make_bin(env, wbuf), warnings);
+    }
+
+    if (destroy_inst) destroy_inst(inst, NULL);
+    dlclose(vk_handle);
+    pthread_mutex_unlock(&state->vulkan_session_mutex);
+
+    map_put(env, &result, "devices", devices);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#else
+    warnings = enif_make_list_cell(env, make_bin(env, "vulkan_unavailable:unsupported_os"), warnings);
+    map_put(env, &result, "devices", devices);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#endif
+}
+
+/* ---------------- Opt-In Read-Only macOS Metal Probe ---------------- */
+
+#if defined(SILICO_GPU_HAS_METAL)
+
+typedef void *(*sg_mtl_copy_all_devices_fn)(void);
+typedef void *(*sg_objc_sel_reg_fn)(const char *);
+typedef void *(*sg_objc_pool_push_fn)(void);
+typedef void (*sg_objc_pool_pop_fn)(void *);
+typedef size_t (*sg_objc_msg_usize_fn)(void *, void *);
+typedef uint64_t (*sg_objc_msg_u64_fn)(void *, void *);
+typedef void *(*sg_objc_msg_id_fn)(void *, void *);
+typedef void *(*sg_objc_msg_id_usize_fn)(void *, void *, size_t);
+typedef const char *(*sg_objc_msg_cstr_fn)(void *, void *);
+typedef uint8_t (*sg_objc_msg_bool_fn)(void *, void *);
+typedef uint8_t (*sg_objc_msg_bool_sel_fn)(void *, void *, void *);
+typedef uint8_t (*sg_objc_msg_bool_iptr_fn)(void *, void *, intptr_t);
+
+typedef struct {
+    intptr_t id;
+    const char *name;
+} sg_mtl_family_entry_t;
+
+static const sg_mtl_family_entry_t sg_mtl_families[] = {
+    {1001, "apple1"},
+    {1002, "apple2"},
+    {1003, "apple3"},
+    {1004, "apple4"},
+    {1005, "apple5"},
+    {1006, "apple6"},
+    {1007, "apple7"},
+    {1008, "apple8"},
+    {1009, "apple9"},
+    {1010, "apple10"},
+    {1011, "apple11"},
+    {2002, "mac2"},
+    {3001, "common1"},
+    {3002, "common2"},
+    {3003, "common3"},
+    {5001, "metal3"},
+    {5002, "metal4"}
+};
+
+#endif /* SILICO_GPU_HAS_METAL */
+
+static ERL_NIF_TERM nif_metal_query(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
+    if (argc != 0) return enif_make_badarg(env);
+
+    ERL_NIF_TERM result = enif_make_new_map(env);
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+
+#if defined(SILICO_GPU_HAS_METAL)
+    SilicoNifState *state = (SilicoNifState *)enif_priv_data(env);
+    if (!silico_nif_state_valid(state)) {
+        warnings = enif_make_list_cell(env, make_bin(env, "metal_unavailable:not_initialized"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    if (pthread_mutex_trylock(&state->metal_session_mutex) != 0) {
+        warnings = enif_make_list_cell(env, make_bin(env, "metal_unavailable:busy"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    void *mtl_handle = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW | RTLD_LOCAL);
+    if (!mtl_handle) {
+        pthread_mutex_unlock(&state->metal_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "metal_unavailable:dlopen_failed"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    sg_mtl_copy_all_devices_fn copy_all = NULL;
+    sg_objc_sel_reg_fn sel_reg = NULL;
+    sg_objc_pool_push_fn pool_push = NULL;
+    sg_objc_pool_pop_fn pool_pop = NULL;
+    void *msg_send_sym = dlsym(RTLD_DEFAULT, "objc_msgSend");
+
+    load_dl_sym(mtl_handle, "MTLCopyAllDevices", &copy_all);
+    load_dl_sym(RTLD_DEFAULT, "sel_registerName", &sel_reg);
+    load_dl_sym(RTLD_DEFAULT, "objc_autoreleasePoolPush", &pool_push);
+    load_dl_sym(RTLD_DEFAULT, "objc_autoreleasePoolPop", &pool_pop);
+
+    if (!copy_all || !sel_reg || !msg_send_sym || !pool_push || !pool_pop) {
+        dlclose(mtl_handle);
+        pthread_mutex_unlock(&state->metal_session_mutex);
+        warnings = enif_make_list_cell(env, make_bin(env, "metal_unavailable:abi_mismatch"), warnings);
+        map_put(env, &result, "devices", devices);
+        map_put(env, &result, "warnings", warnings);
+        return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+    }
+
+    sg_objc_msg_usize_fn msg_usize = NULL;
+    sg_objc_msg_u64_fn msg_u64 = NULL;
+    sg_objc_msg_id_fn msg_id = NULL;
+    sg_objc_msg_id_usize_fn msg_id_usize = NULL;
+    sg_objc_msg_cstr_fn msg_cstr = NULL;
+    sg_objc_msg_bool_fn msg_bool = NULL;
+    sg_objc_msg_bool_sel_fn msg_bool_sel = NULL;
+    sg_objc_msg_bool_iptr_fn msg_bool_iptr = NULL;
+
+    memcpy(&msg_usize, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_u64, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_id, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_id_usize, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_cstr, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_bool, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_bool_sel, &msg_send_sym, sizeof(msg_send_sym));
+    memcpy(&msg_bool_iptr, &msg_send_sym, sizeof(msg_send_sym));
+
+    void *sel_responds = sel_reg("respondsToSelector:");
+    void *sel_count = sel_reg("count");
+    void *sel_obj_at = sel_reg("objectAtIndex:");
+    void *sel_name = sel_reg("name");
+    void *sel_utf8 = sel_reg("UTF8String");
+    void *sel_reg_id = sel_reg("registryID");
+    void *sel_unified = sel_reg("hasUnifiedMemory");
+    void *sel_low_power = sel_reg("isLowPower");
+    void *sel_removable = sel_reg("isRemovable");
+    void *sel_raytracing = sel_reg("supportsRaytracing");
+    void *sel_bc = sel_reg("supportsBCTextureCompression");
+    void *sel_tg_mem = sel_reg("maxThreadgroupMemoryLength");
+    void *sel_workset = sel_reg("recommendedMaxWorkingSetSize");
+    void *sel_supports_fam = sel_reg("supportsFamily:");
+
+    void *pool = pool_push();
+    void *arr = copy_all();
+    if (arr) {
+        size_t count = msg_usize(arr, sel_count);
+        if (count > 64) count = 64;
+        ERL_NIF_TERM dev_terms[64];
+        unsigned int out_cnt = 0;
+
+        for (size_t i = 0; i < count; i++) {
+            void *dev = msg_id_usize(arr, sel_obj_at, i);
+            if (!dev) continue;
+
+            ERL_NIF_TERM info = enif_make_new_map(env);
+
+            if (msg_bool_sel(dev, sel_responds, sel_name)) {
+                void *ns_name = msg_id(dev, sel_name);
+                if (ns_name) {
+                    const char *cname = msg_cstr(ns_name, sel_utf8);
+                    if (cname && cname[0] != '\0') {
+                        map_put(env, &info, "name", make_bin(env, cname));
+                    }
+                }
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_reg_id)) {
+                uint64_t rid = msg_u64(dev, sel_reg_id);
+                if (rid > 0) {
+                    map_put(env, &info, "registry_id", enif_make_uint64(env, rid));
+                }
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_unified)) {
+                int v = msg_bool(dev, sel_unified) != 0;
+                map_put(env, &info, "has_unified_memory", enif_make_atom(env, v ? "true" : "false"));
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_low_power)) {
+                int v = msg_bool(dev, sel_low_power) != 0;
+                map_put(env, &info, "is_low_power", enif_make_atom(env, v ? "true" : "false"));
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_removable)) {
+                int v = msg_bool(dev, sel_removable) != 0;
+                map_put(env, &info, "is_removable", enif_make_atom(env, v ? "true" : "false"));
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_raytracing)) {
+                int v = msg_bool(dev, sel_raytracing) != 0;
+                map_put(env, &info, "supports_raytracing", enif_make_atom(env, v ? "true" : "false"));
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_bc)) {
+                int v = msg_bool(dev, sel_bc) != 0;
+                map_put(env, &info, "supports_bc", enif_make_atom(env, v ? "true" : "false"));
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_tg_mem)) {
+                uint64_t tg = (uint64_t)msg_usize(dev, sel_tg_mem);
+                if (tg > 0) {
+                    map_put(env, &info, "max_threadgroup_memory_bytes", enif_make_uint64(env, tg));
+                }
+            }
+            if (msg_bool_sel(dev, sel_responds, sel_workset)) {
+                uint64_t ws = msg_u64(dev, sel_workset);
+                if (ws > 0) {
+                    map_put(env, &info, "recommended_max_working_set_bytes", enif_make_uint64(env, ws));
+                }
+            }
+
+            int supports_fp16 = 0;
+            if (msg_bool_sel(dev, sel_responds, sel_supports_fam)) {
+                ERL_NIF_TERM fam_terms[sizeof(sg_mtl_families) / sizeof(sg_mtl_families[0])];
+                unsigned int fam_cnt = 0;
+                for (size_t f = 0; f < sizeof(sg_mtl_families) / sizeof(sg_mtl_families[0]); f++) {
+                    if (msg_bool_iptr(dev, sel_supports_fam, sg_mtl_families[f].id) != 0) {
+                        fam_terms[fam_cnt++] = make_bin(env, sg_mtl_families[f].name);
+                        supports_fp16 = 1;
+                    }
+                }
+                if (fam_cnt > 0) {
+                    map_put(env, &info, "gpu_families", enif_make_list_from_array(env, fam_terms, fam_cnt));
+                }
+            }
+            map_put(env, &info, "supports_fp16", enif_make_atom(env, supports_fp16 ? "true" : "false"));
+
+            dev_terms[out_cnt++] = info;
+        }
+
+        devices = enif_make_list_from_array(env, dev_terms, out_cnt);
+        CFRelease((CFTypeRef)arr);
+    }
+
+    pool_pop(pool);
+    dlclose(mtl_handle);
+    pthread_mutex_unlock(&state->metal_session_mutex);
+
+    map_put(env, &result, "devices", devices);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#else
+    warnings = enif_make_list_cell(env, make_bin(env, "metal_unavailable:unsupported_os"), warnings);
+    map_put(env, &result, "devices", devices);
+    map_put(env, &result, "warnings", warnings);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), result);
+#endif
+}
+
 /* ---------------- NIF Entrypoints ---------------- */
 
 static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -3583,14 +4622,14 @@ static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 #endif
 }
 
-/* Allocate versioned refcounted NVML state in priv_data so hot upgrades across
- * distinct .so images share the same session admission mutex and resolved symbol
+/* Allocate versioned refcounted NIF state in priv_data so hot upgrades across
+ * distinct .so images share the same session admission mutexes and NVML symbol
  * table. Validated libnvidia-ml.so.1 stays resident via RTLD_NODELETE. */
 static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     (void)env;
     (void)load_info;
-#if defined(SILICO_GPU_HAS_NVML)
-    SilicoNvmlState *st = silico_nvml_state_create();
+#if defined(SILICO_GPU_HAS_STATE)
+    SilicoNifState *st = silico_nif_state_create();
     if (!st) return -1;
     *priv_data = st;
 #else
@@ -3602,16 +4641,16 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
 static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
     (void)env;
     (void)load_info;
-#if defined(SILICO_GPU_HAS_NVML)
+#if defined(SILICO_GPU_HAS_STATE)
     if (old_priv_data && *old_priv_data != NULL) {
-        SilicoNvmlState *old = (SilicoNvmlState *)(*old_priv_data);
-        if (silico_nvml_state_valid(old)) {
+        SilicoNifState *old = (SilicoNifState *)(*old_priv_data);
+        if (silico_nif_state_valid(old)) {
             atomic_fetch_add_explicit(&old->refcount, 1u, memory_order_acq_rel);
             *priv_data = old;
             return 0;
         }
     }
-    SilicoNvmlState *st = silico_nvml_state_create();
+    SilicoNifState *st = silico_nif_state_create();
     if (!st) return -1;
     *priv_data = st;
 #else
@@ -3623,16 +4662,24 @@ static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ER
 
 static void on_unload(ErlNifEnv *env, void *priv_data) {
     (void)env;
-#if defined(SILICO_GPU_HAS_NVML)
-    SilicoNvmlState *st = (SilicoNvmlState *)priv_data;
-    if (!silico_nvml_state_valid(st)) return;
+#if defined(SILICO_GPU_HAS_STATE)
+    SilicoNifState *st = (SilicoNifState *)priv_data;
+    if (!silico_nif_state_valid(st)) return;
     if (atomic_fetch_sub_explicit(&st->refcount, 1u, memory_order_acq_rel) == 1u) {
+#if defined(SILICO_GPU_HAS_NVML)
         if (st->table.handle != NULL) {
             dlclose(st->table.handle);
             st->table.handle = NULL;
         }
         pthread_mutex_destroy(&st->session_mutex);
         pthread_mutex_destroy(&st->load_mutex);
+#endif
+#if defined(SILICO_GPU_HAS_VULKAN)
+        pthread_mutex_destroy(&st->vulkan_session_mutex);
+#endif
+#if defined(SILICO_GPU_HAS_METAL)
+        pthread_mutex_destroy(&st->metal_session_mutex);
+#endif
         free(st);
     }
 #else
@@ -3643,7 +4690,9 @@ static void on_unload(ErlNifEnv *env, void *priv_data) {
 static ErlNifFunc nif_funcs[] = {
     {"is_loaded", 0, nif_is_loaded, 0},
     {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"nvml_query", 1, nif_nvml_query, ERL_NIF_DIRTY_JOB_IO_BOUND}
+    {"nvml_query", 1, nif_nvml_query, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"vulkan_query", 0, nif_vulkan_query, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"metal_query", 0, nif_metal_query, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
 ERL_NIF_INIT(silico_gpu_nif, nif_funcs, on_load, NULL, on_upgrade, on_unload)

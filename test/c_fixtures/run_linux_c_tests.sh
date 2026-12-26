@@ -95,7 +95,9 @@ erlc -o "$WORK_DIR/ebin" \
     "$REPO_ROOT/src/silico_gpu_normalize.erl" \
     "$REPO_ROOT/src/silico_gpu_linux_pure.erl" \
     "$REPO_ROOT/src/silico_gpu_darwin_pure.erl" \
-    "$REPO_ROOT/src/silico_gpu_nvml.erl"
+    "$REPO_ROOT/src/silico_gpu_nvml.erl" \
+    "$REPO_ROOT/src/silico_gpu_vulkan.erl" \
+    "$REPO_ROOT/src/silico_gpu_metal.erl"
 
 make -C "$REPO_ROOT" -B PRIV_DIR="$WORK_DIR/priv" CFLAGS="${EXTRA_CFLAGS:-} -Werror" all
 
@@ -288,6 +290,11 @@ erl -noshell -pa "$WORK_DIR/ebin" -eval '
                      revision, pci_class, current_link_width, max_link_width],
                maps:is_key(K, Pci)
         ],
+        RemLine =
+            case maps:find(removable, Pci) of
+                {ok, RBool} -> [io_lib:format("removable=~s~n", [RBool])];
+                error -> []
+            end,
         UpLines =
             case maps:find(upstream_ports, Pci) of
                 error -> [];
@@ -304,7 +311,7 @@ erl -noshell -pa "$WORK_DIR/ebin" -eval '
                         || {Idx, H} <- lists:zip(lists:seq(0, length(Hops) - 1), Hops)
                     ]
             end,
-        iolist_to_binary([RtLine, StrLines, IntLines, UpLines])
+        iolist_to_binary([RtLine, StrLines, IntLines, RemLine, UpLines])
     end,
 
     PciFixtures = [F1Gpu, F2Gpu, F3Gpu, F4Gpu, F5Gpu, F6Gpu, F7Gpu, F8Gpu, F9Gpu, F10Gpu],

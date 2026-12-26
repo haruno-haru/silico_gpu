@@ -9,14 +9,14 @@ import silico/gpu/types.{
   type Snapshot, Auto,
 }
 
-/// Opaque builder for live probe options (`method` and opt-in Linux `nvml`).
+/// Opaque builder for live probe options (`method`, `nvml`, `vulkan`, `metal`).
 pub opaque type ProbeOptions {
-  ProbeOptions(method: ProbeMethod, nvml: Bool)
+  ProbeOptions(method: ProbeMethod, nvml: Bool, vulkan: Bool, metal: Bool)
 }
 
-/// Returns default live probe options (`method = Auto`, `nvml = False`).
+/// Returns default live probe options (`method = Auto`, `nvml = False`, `vulkan = False`, `metal = False`).
 pub fn options() -> ProbeOptions {
-  ProbeOptions(method: Auto, nvml: False)
+  ProbeOptions(method: Auto, nvml: False, vulkan: False, metal: False)
 }
 
 /// Sets the probe method on `ProbeOptions`.
@@ -27,6 +27,16 @@ pub fn with_method(opts: ProbeOptions, method: ProbeMethod) -> ProbeOptions {
 /// Enables or disables opt-in read-only NVML enrichment on Linux (`False` by default).
 pub fn with_nvml(opts: ProbeOptions, enabled: Bool) -> ProbeOptions {
   ProbeOptions(..opts, nvml: enabled)
+}
+
+/// Enables or disables opt-in read-only Vulkan 1.1+ enrichment on Linux/Android (`False` by default).
+pub fn with_vulkan(opts: ProbeOptions, enabled: Bool) -> ProbeOptions {
+  ProbeOptions(..opts, vulkan: enabled)
+}
+
+/// Enables or disables opt-in read-only Metal enrichment on macOS (`False` by default).
+pub fn with_metal(opts: ProbeOptions, enabled: Bool) -> ProbeOptions {
+  ProbeOptions(..opts, metal: enabled)
 }
 
 /// Returns `True` when the optional C11 NIF is loaded and enabled in the current BEAM node.
@@ -44,13 +54,15 @@ pub fn probe_with(method: ProbeMethod) -> Result(Snapshot, ProbeError)
 
 /// Performs a live read-only probe using explicit `ProbeOptions`.
 pub fn probe_with_options(opts: ProbeOptions) -> Result(Snapshot, ProbeError) {
-  probe_with_options_ffi(opts.method, opts.nvml)
+  probe_with_options_ffi(opts.method, opts.nvml, opts.vulkan, opts.metal)
 }
 
 @external(erlang, "silico_gpu_gleam_ffi", "probe_with_options")
 fn probe_with_options_ffi(
   method: ProbeMethod,
   nvml: Bool,
+  vulkan: Bool,
+  metal: Bool,
 ) -> Result(Snapshot, ProbeError)
 
 /// Returns the detected GPU devices using `Auto`.
@@ -91,13 +103,15 @@ pub fn capabilities_with(
 pub fn capabilities_with_options(
   opts: ProbeOptions,
 ) -> Result(List(#(String, CapabilityValue)), ProbeError) {
-  capabilities_with_options_ffi(opts.method, opts.nvml)
+  capabilities_with_options_ffi(opts.method, opts.nvml, opts.vulkan, opts.metal)
 }
 
 @external(erlang, "silico_gpu_gleam_ffi", "capabilities_with_options")
 fn capabilities_with_options_ffi(
   method: ProbeMethod,
   nvml: Bool,
+  vulkan: Bool,
+  metal: Bool,
 ) -> Result(List(#(String, CapabilityValue)), ProbeError)
 
 /// Formats detected GPU devices as a human-readable multi-line summary using `Auto`.
@@ -113,11 +127,13 @@ pub fn format_devices_with(method: ProbeMethod) -> Result(String, ProbeError)
 pub fn format_devices_with_options(
   opts: ProbeOptions,
 ) -> Result(String, ProbeError) {
-  format_devices_with_options_ffi(opts.method, opts.nvml)
+  format_devices_with_options_ffi(opts.method, opts.nvml, opts.vulkan, opts.metal)
 }
 
 @external(erlang, "silico_gpu_gleam_ffi", "format_devices_with_options")
 fn format_devices_with_options_ffi(
   method: ProbeMethod,
   nvml: Bool,
+  vulkan: Bool,
+  metal: Bool,
 ) -> Result(String, ProbeError)

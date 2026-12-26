@@ -4,30 +4,39 @@
     nif_loaded/0,
     probe/1,
     probe_with_options/2,
+    probe_with_options/4,
     capabilities/1,
     capabilities_with_options/2,
+    capabilities_with_options/4,
     format_devices/1,
-    format_devices_with_options/2
+    format_devices_with_options/2,
+    format_devices_with_options/4
 ]).
 
 nif_loaded() ->
     silico_gpu:nif_loaded().
 
 probe(MethodTag) ->
-    probe_with_options(MethodTag, false).
+    probe_with_options(MethodTag, false, false, false).
 
 probe_with_options(MethodTag, Nvml) ->
-    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
+    probe_with_options(MethodTag, Nvml, false, false).
+
+probe_with_options(MethodTag, Nvml, Vulkan, Metal) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml, vulkan => Vulkan, metal => Metal},
     case silico_gpu:probe(Opts) of
         {ok, ErlSnap} -> {ok, to_gleam_snapshot(ErlSnap)};
         {error, Reason} -> {error, to_gleam_error(Reason)}
     end.
 
 capabilities(MethodTag) ->
-    capabilities_with_options(MethodTag, false).
+    capabilities_with_options(MethodTag, false, false, false).
 
 capabilities_with_options(MethodTag, Nvml) ->
-    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
+    capabilities_with_options(MethodTag, Nvml, false, false).
+
+capabilities_with_options(MethodTag, Nvml, Vulkan, Metal) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml, vulkan => Vulkan, metal => Metal},
     case silico_gpu:capabilities(Opts) of
         {ok, CapsMap} ->
             Pairs = lists:sort(maps:to_list(CapsMap)),
@@ -37,10 +46,13 @@ capabilities_with_options(MethodTag, Nvml) ->
     end.
 
 format_devices(MethodTag) ->
-    format_devices_with_options(MethodTag, false).
+    format_devices_with_options(MethodTag, false, false, false).
 
 format_devices_with_options(MethodTag, Nvml) ->
-    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml},
+    format_devices_with_options(MethodTag, Nvml, false, false).
+
+format_devices_with_options(MethodTag, Nvml, Vulkan, Metal) ->
+    Opts = #{method => decode_method_opt(MethodTag), nvml => Nvml, vulkan => Vulkan, metal => Metal},
     case silico_gpu:format_devices(Opts) of
         {ok, Bin} -> {ok, Bin};
         {error, Reason} -> {error, to_gleam_error(Reason)}
@@ -145,6 +157,7 @@ to_device(D) ->
         State,
         opt(maps:get(device_path, D, undefined)),
         opt(maps:get(accessible, D, undefined)),
+        opt(maps:get(removable, D, undefined)),
         MemModel,
         opt(maps:get(vram_bytes, D, undefined)),
         opt(maps:get(compute_units, D, undefined)),

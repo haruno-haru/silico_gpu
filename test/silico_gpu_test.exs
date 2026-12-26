@@ -27,7 +27,10 @@ defmodule Silico.GPUTest do
     assert is_list(caps["gpu.drivers"])
     assert is_boolean(caps["gpu.has_unified_memory"])
     assert is_boolean(caps["gpu.has_dedicated_vram"])
+    assert is_boolean(caps["gpu.has_removable"])
     assert caps["gpu.probe_complete"] == complete
+    refute Map.has_key?(caps, "gpu.apis")
+    refute Map.has_key?(caps, "gpu.features")
     assert Enum.all?(Map.keys(caps), &String.starts_with?(&1, "gpu."))
 
     assert {:ok, summary} = GPU.format_devices(snap)
@@ -73,10 +76,22 @@ defmodule Silico.GPUTest do
     assert {:error, {:invalid_method, :bogus}} = GPU.probe(method: :bogus)
     assert {:error, {:invalid_nvml, "yes"}} = GPU.probe(nvml: "yes")
     assert {:error, {:invalid_nvml, "/tmp/libnvml.so"}} = GPU.probe(nvml: "/tmp/libnvml.so")
+    assert {:error, {:invalid_vulkan, "yes"}} = GPU.probe(vulkan: "yes")
+    assert {:error, {:invalid_vulkan, "/tmp/libvulkan.so"}} = GPU.probe(vulkan: "/tmp/libvulkan.so")
+    assert {:error, {:invalid_metal, "yes"}} = GPU.probe(metal: "yes")
+    assert {:error, {:invalid_metal, 1}} = GPU.probe(metal: 1)
     assert {:error, :nvml_requires_nif} = GPU.probe(method: :pure_erlang, nvml: true)
     assert {:error, :nvml_requires_nif} = GPU.devices(method: :pure_erlang, nvml: true)
     assert {:error, :nvml_requires_nif} = GPU.capabilities(method: :pure_erlang, nvml: true)
     assert {:error, :nvml_requires_nif} = GPU.format_devices(method: :pure_erlang, nvml: true)
+    assert {:error, :vulkan_requires_nif} = GPU.probe(method: :pure_erlang, vulkan: true)
+    assert {:error, :vulkan_requires_nif} = GPU.devices(method: :pure_erlang, vulkan: true)
+    assert {:error, :vulkan_requires_nif} = GPU.capabilities(method: :pure_erlang, vulkan: true)
+    assert {:error, :vulkan_requires_nif} = GPU.format_devices(method: :pure_erlang, vulkan: true)
+    assert {:error, :metal_requires_nif} = GPU.probe(method: :pure_erlang, metal: true)
+    assert {:error, :metal_requires_nif} = GPU.devices(method: :pure_erlang, metal: true)
+    assert {:error, :metal_requires_nif} = GPU.capabilities(method: :pure_erlang, metal: true)
+    assert {:error, :metal_requires_nif} = GPU.format_devices(method: :pure_erlang, metal: true)
   end
 
   test "matches full normalized snapshot between :nif and :pure_erlang" do
@@ -382,6 +397,109 @@ defmodule Silico.GPUTest do
 
       assert {:ok, summary} = GPU.format_devices(nif_snap)
       assert summary =~ "NVIDIA / nvidia (arch=#{exp_arch}, #{exp_model})"
+    end
+  end
+
+  test "surfaces removable GPUs and opt-in Vulkan/Metal API capabilities into structs" do
+    raw = %{
+      os: :linux,
+      arch: :x86_64,
+      kernel_release: "6.12.0",
+      complete: true,
+      warnings: [],
+      raw_devices: [
+        %{
+          id: "/sys/devices/pci0000:00/0000:00:01.0/0000:04:00.0",
+          name: "renderD128",
+          vendor: "AMD",
+          family: "amdgpu",
+          bus: :pci,
+          driver: "amdgpu",
+          state: :ready,
+          device_path: "/dev/dri/renderD128",
+          accessible: true,
+          pci: %{
+            slot: "0000:04:00.0",
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            removable: true
+          },
+          details: %{"linux.power_runtime_status" => "active"}
+        }
+      ]
+    }
+
+    base_erl = :silico_gpu.normalize_raw(raw, :nif)
+
+    vk_erl =
+      :silico_gpu_vulkan.enrich(base_erl, true, fn ->
+        {:ok,
+         %{
+           warnings: [],
+           devices: [
+             %{
+               api_version: "1.3.296",
+               vendor_id: 0x1002,
+               device_id: 0x744C,
+               device_type: "discrete",
+               device_name: "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+               driver_name: "radv",
+               driver_info: "Mesa 25.0.0",
+               pci_domain: 0,
+               pci_bus: 4,
+               pci_device: 0,
+               pci_function: 0,
+               subgroup_size: 64,
+               min_subgroup_size: 32,
+               max_subgroup_size: 64,
+               ray_query: true,
+               ray_tracing_pipeline: true,
+               acceleration_structure: true,
+               bc_compression: true,
+               astc: false,
+               fp16: true,
+               int64: true,
+               bda: true,
+               coop_matrix: true,
+               mesh_shader: true,
+               max_shared_memory_bytes: 65_536,
+               max_push_constant_bytes: 128
+             }
+           ]
+         }}
+      end)
+
+    snap = GPU.from_erlang(vk_erl)
+    assert [%Device{} = gpu] = snap.devices
+    assert gpu.removable == true
+    assert gpu.details["pci.removable"] == true
+    assert gpu.details["vulkan.api_version"] == "1.3.296"
+    assert gpu.details["vulkan.ray_query"] == true
+    assert gpu.details["vulkan.bc_compression"] == true
+    assert gpu.details["vulkan.min_subgroup_size"] == 32
+    assert gpu.details["vulkan.max_subgroup_size"] == 64
+
+    assert {:ok, caps} = GPU.capabilities(snap)
+    assert caps["gpu.has_removable"] == true
+    assert caps["gpu.apis"] == ["vulkan"]
+    assert caps["gpu.has_ray_query"] == true
+    assert caps["gpu.has_bc_compression"] == true
+    assert caps["gpu.min_subgroup_size"] == 32
+    assert caps["gpu.max_subgroup_size"] == 64
+    assert "ray_query" in caps["gpu.features"]
+
+    assert {:ok, summary} = GPU.format_devices(snap)
+    assert summary =~ "removable=true"
+
+    if :os.type() == {:unix, :darwin} and GPU.nif_loaded?() do
+      assert {:ok, %Snapshot{probe: %Probe{complete: true, warnings: []}} = mtl_snap} =
+               GPU.probe(metal: true)
+
+      assert {:ok, mtl_caps} = GPU.capabilities(mtl_snap)
+      assert mtl_caps["gpu.apis"] == ["metal"]
+      assert is_boolean(mtl_caps["gpu.has_ray_tracing"])
+      assert is_boolean(mtl_caps["gpu.has_bc_compression"])
+      assert is_list(mtl_caps["gpu.metal_families"])
     end
   end
 

@@ -35,13 +35,19 @@ fn test_pure_erlang_probe() {
 }
 
 fn test_probe_options() {
-  let opts = gpu.options() |> gpu.with_method(Auto) |> gpu.with_nvml(False)
+  let opts =
+    gpu.options()
+    |> gpu.with_method(Auto)
+    |> gpu.with_nvml(False)
+    |> gpu.with_vulkan(False)
+    |> gpu.with_metal(False)
   let assert Ok(snap) = gpu.probe_with_options(opts)
   let assert True = snap.vsn == 1
   let assert Ok(devs) = gpu.devices_with_options(opts)
   let assert True = list_len(devs) == list_len(snap.devices)
   let assert Ok(caps) = gpu.capabilities_with_options(opts)
   let assert True = has_cap(caps, "gpu.count")
+  let assert True = has_cap(caps, "gpu.has_removable")
   let assert Ok(summary) = gpu.format_devices_with_options(opts)
   let assert True = summary != ""
 
@@ -68,6 +74,28 @@ fn test_probe_options() {
     gpu.capabilities_with_options(bad_opts)
   let assert Error(ProbeFailed("nvml_requires_nif")) =
     gpu.format_devices_with_options(bad_opts)
+
+  let bad_vk_opts =
+    gpu.options() |> gpu.with_method(PureErlang) |> gpu.with_vulkan(True)
+  let assert Error(ProbeFailed("vulkan_requires_nif")) =
+    gpu.probe_with_options(bad_vk_opts)
+  let assert Error(ProbeFailed("vulkan_requires_nif")) =
+    gpu.devices_with_options(bad_vk_opts)
+  let assert Error(ProbeFailed("vulkan_requires_nif")) =
+    gpu.capabilities_with_options(bad_vk_opts)
+  let assert Error(ProbeFailed("vulkan_requires_nif")) =
+    gpu.format_devices_with_options(bad_vk_opts)
+
+  let bad_mtl_opts =
+    gpu.options() |> gpu.with_method(PureErlang) |> gpu.with_metal(True)
+  let assert Error(ProbeFailed("metal_requires_nif")) =
+    gpu.probe_with_options(bad_mtl_opts)
+  let assert Error(ProbeFailed("metal_requires_nif")) =
+    gpu.devices_with_options(bad_mtl_opts)
+  let assert Error(ProbeFailed("metal_requires_nif")) =
+    gpu.capabilities_with_options(bad_mtl_opts)
+  let assert Error(ProbeFailed("metal_requires_nif")) =
+    gpu.format_devices_with_options(bad_mtl_opts)
   Nil
 }
 

@@ -157,7 +157,8 @@ merge_raw_devices(A, B) ->
     Details0 = maps:merge(DetailsB, DetailsA),
     Details = merge_runtime_status_detail(Details0, DetailsA, DetailsB),
     Roles = lists:usort(maps:get(roles, A, []) ++ maps:get(roles, B, [])),
-    Pci = merge_opt_map(maps:get(pci, A, undefined), maps:get(pci, B, undefined)),
+    Pci = merge_pci_map(maps:get(pci, A, undefined), maps:get(pci, B, undefined)),
+    Removable = merge_removable(maps:get(removable, A, undefined), maps:get(removable, B, undefined)),
     Base = #{
         id => first_defined([opt_nonempty_bin(maps:get(id, A, undefined)), opt_nonempty_bin(maps:get(id, B, undefined))]),
         name => pick_name(A, B),
@@ -173,6 +174,7 @@ merge_raw_devices(A, B) ->
         state => pick_known_atom(maps:get(state, A, unknown), maps:get(state, B, unknown)),
         device_path => DevPath,
         accessible => Accessible,
+        removable => Removable,
         memory_model => pick_known_atom(maps:get(memory_model, A, unknown), maps:get(memory_model, B, unknown)),
         vram_bytes => first_defined([opt_pos_int(maps:get(vram_bytes, A, undefined)), opt_pos_int(maps:get(vram_bytes, B, undefined))]),
         compute_units => first_defined([opt_pos_int(maps:get(compute_units, A, undefined)), opt_pos_int(maps:get(compute_units, B, undefined))]),
@@ -186,10 +188,21 @@ merge_raw_devices(A, B) ->
     },
     strip_undefined(Base).
 
-merge_opt_map(A, B) when is_map(A), is_map(B) -> maps:merge(B, A);
-merge_opt_map(A, _) when is_map(A) -> A;
-merge_opt_map(_, B) when is_map(B) -> B;
-merge_opt_map(_, _) -> undefined.
+merge_pci_map(A, B) when is_map(A), is_map(B) ->
+    M0 = maps:merge(B, A),
+    case merge_removable(maps:get(removable, A, undefined), maps:get(removable, B, undefined)) of
+        undefined -> M0;
+        Rem -> M0#{removable => Rem}
+    end;
+merge_pci_map(A, _) when is_map(A) -> A;
+merge_pci_map(_, B) when is_map(B) -> B;
+merge_pci_map(_, _) -> undefined.
+
+merge_removable(true, _) -> true;
+merge_removable(_, true) -> true;
+merge_removable(false, _) -> false;
+merge_removable(_, false) -> false;
+merge_removable(_, _) -> undefined.
 
 %% Preserve any non-"active" runtime PM status so a higher-priority source that
 %% sampled "active" earlier cannot mask a later "suspended"/"unreadable" sample.
@@ -265,7 +278,22 @@ normalize_device(Raw) ->
         ],
         sanitize_details(maps:get(details, Raw, #{}))
     ),
-    Details = maps:merge(Details0, normalize_pci_upstream(RawPci, Pci)),
+    PciRemovable =
+        case RawPci of
+            #{removable := R} when is_boolean(R) -> R;
+            _ -> undefined
+        end,
+    Details0b =
+        case PciRemovable of
+            true -> Details0#{<<"pci.removable">> => true};
+            false ->
+                case maps:get(<<"pci.removable">>, Details0, undefined) of
+                    true -> Details0;
+                    _ -> Details0#{<<"pci.removable">> => false}
+                end;
+            undefined -> Details0
+        end,
+    Details = maps:merge(Details0b, normalize_pci_upstream(RawPci, Pci)),
     Driver = opt_nonempty_bin(maps:get(driver, Raw, undefined)),
     DriverVersion = opt_nonempty_bin(maps:get(driver_version, Raw, undefined)),
     Bus0 = normalize_bus(maps:get(bus, Raw, unknown)),
@@ -323,6 +351,13 @@ normalize_device(Raw) ->
              is_integer(G), G >= 0
     ]),
 
+    Removable = resolve_removable(
+        maps:get(removable, Raw, undefined),
+        PciRemovable,
+        Details1,
+        Bus
+    ),
+
     strip_undefined(#{
         id => opt_nonempty_bin(maps:get(id, Raw, undefined)),
         name => first_defined([opt_nonempty_bin(maps:get(name, Raw, undefined)), <<"unknown">>]),
@@ -338,6 +373,7 @@ normalize_device(Raw) ->
         state => State,
         device_path => DevPath,
         accessible => Accessible,
+        removable => Removable,
         memory_model => MemoryModel,
         vram_bytes => VramBytes,
         compute_units => opt_pos_int(maps:get(compute_units, Raw, undefined)),
@@ -349,6 +385,29 @@ normalize_device(Raw) ->
         pci => Pci,
         details => Details1
     }).
+
+resolve_removable(RawRem, PciRem, Details, Bus) ->
+    IsTrue =
+        RawRem =:= true orelse
+        PciRem =:= true orelse
+        maps:get(<<"pci.removable">>, Details, undefined) =:= true orelse
+        maps:get(<<"iokit.pci_external">>, Details, undefined) =:= true orelse
+        maps:get(<<"iokit.pci_tunnelled">>, Details, undefined) =:= true,
+    case IsTrue of
+        true ->
+            true;
+        false ->
+            IsFalse =
+                RawRem =:= false orelse
+                PciRem =:= false orelse
+                maps:get(<<"pci.removable">>, Details, undefined) =:= false orelse
+                maps:get(<<"iokit.pci_external">>, Details, undefined) =:= false orelse
+                Bus =:= soc,
+            case IsFalse of
+                true -> false;
+                false -> undefined
+            end
+    end.
 
 normalize_kind(integrated) -> integrated;
 normalize_kind(discrete) -> discrete;
@@ -905,6 +964,7 @@ capabilities(#{probe := Probe, devices := Devices}) ->
     HasUnified = lists:any(fun(D) -> maps:get(memory_model, D, unknown) =:= unified end, Devices),
     DedicatedDevs = [D || D <- Devices, maps:get(memory_model, D, unknown) =:= dedicated],
     HasDedicated = DedicatedDevs =/= [],
+    HasRemovable = lists:any(fun(D) -> maps:get(removable, D, false) =:= true end, Devices),
     Base = #{
         <<"gpu.count">> => length(Devices),
         <<"gpu.ready_count">> => ReadyCount,
@@ -917,15 +977,132 @@ capabilities(#{probe := Probe, devices := Devices}) ->
         <<"gpu.drivers">> => Drivers,
         <<"gpu.has_unified_memory">> => HasUnified,
         <<"gpu.has_dedicated_vram">> => HasDedicated,
+        <<"gpu.has_removable">> => HasRemovable,
         <<"gpu.probe_complete">> => maps:get(complete, Probe, true) =:= true
     },
-    case DedicatedDevs =/= [] andalso lists:all(fun(D) -> is_integer(maps:get(vram_bytes, D, undefined)) end, DedicatedDevs) of
-        true ->
-            TotalVram = lists:sum([maps:get(vram_bytes, D) || D <- DedicatedDevs]),
-            Base#{<<"gpu.dedicated_vram_bytes">> => TotalVram};
+    Base1 =
+        case DedicatedDevs =/= [] andalso lists:all(fun(D) -> is_integer(maps:get(vram_bytes, D, undefined)) end, DedicatedDevs) of
+            true ->
+                TotalVram = lists:sum([maps:get(vram_bytes, D) || D <- DedicatedDevs]),
+                Base#{<<"gpu.dedicated_vram_bytes">> => TotalVram};
+            false ->
+                Base
+        end,
+    merge_api_capabilities(Base1, Devices).
+
+merge_api_capabilities(Caps0, Devices) ->
+    DetailMaps = [maps:get(details, D, #{}) || D <- Devices],
+    HasVk = lists:any(fun(M) -> has_key_prefix(M, <<"vulkan.">>) end, DetailMaps),
+    HasMtl = lists:any(fun(M) -> has_key_prefix(M, <<"metal.">>) end, DetailMaps),
+    case HasVk orelse HasMtl of
         false ->
-            Base
+            Caps0;
+        true ->
+            Apis =
+                [<<"vulkan">> || HasVk] ++
+                [<<"metal">> || HasMtl],
+            HasRayQuery = any_detail_true(DetailMaps, <<"vulkan.ray_query">>),
+            HasRayTracing =
+                any_detail_true(DetailMaps, <<"vulkan.ray_tracing_pipeline">>) orelse
+                any_detail_true(DetailMaps, <<"metal.supports_raytracing">>),
+            HasAccelStruct = any_detail_true(DetailMaps, <<"vulkan.acceleration_structure">>),
+            HasBc =
+                any_detail_true(DetailMaps, <<"vulkan.bc_compression">>) orelse
+                any_detail_true(DetailMaps, <<"metal.supports_bc">>),
+            HasAstc = any_detail_true(DetailMaps, <<"vulkan.astc">>),
+            HasFp16 =
+                any_detail_true(DetailMaps, <<"vulkan.fp16">>) orelse
+                any_detail_true(DetailMaps, <<"metal.supports_fp16">>),
+            HasInt64 = any_detail_true(DetailMaps, <<"vulkan.int64">>),
+            HasBda = any_detail_true(DetailMaps, <<"vulkan.bda">>),
+            HasCoopMatrix = any_detail_true(DetailMaps, <<"vulkan.coop_matrix">>),
+            HasMeshShader = any_detail_true(DetailMaps, <<"vulkan.mesh_shader">>),
+            Features = lists:usort(
+                [<<"acceleration_structure">> || HasAccelStruct] ++
+                [<<"astc">> || HasAstc] ++
+                [<<"bc_compression">> || HasBc] ++
+                [<<"bda">> || HasBda] ++
+                [<<"coop_matrix">> || HasCoopMatrix] ++
+                [<<"fp16">> || HasFp16] ++
+                [<<"int64">> || HasInt64] ++
+                [<<"mesh_shader">> || HasMeshShader] ++
+                [<<"ray_query">> || HasRayQuery] ++
+                [<<"ray_tracing">> || HasRayTracing]
+            ),
+            Caps1 = Caps0#{
+                <<"gpu.apis">> => Apis,
+                <<"gpu.features">> => Features,
+                <<"gpu.has_ray_tracing">> => HasRayTracing,
+                <<"gpu.has_bc_compression">> => HasBc,
+                <<"gpu.has_fp16">> => HasFp16
+            },
+            Caps2 =
+                case HasVk of
+                    false ->
+                        Caps1;
+                    true ->
+                        SubMins = lists:filtermap(
+                            fun(M) ->
+                                case first_defined([
+                                    opt_pos_int(maps:get(<<"vulkan.min_subgroup_size">>, M, undefined)),
+                                    opt_pos_int(maps:get(<<"vulkan.subgroup_size">>, M, undefined))
+                                ]) of
+                                    undefined -> false;
+                                    V -> {true, V}
+                                end
+                            end,
+                            DetailMaps
+                        ),
+                        SubMaxs = lists:filtermap(
+                            fun(M) ->
+                                case first_defined([
+                                    opt_pos_int(maps:get(<<"vulkan.max_subgroup_size">>, M, undefined)),
+                                    opt_pos_int(maps:get(<<"vulkan.subgroup_size">>, M, undefined))
+                                ]) of
+                                    undefined -> false;
+                                    V -> {true, V}
+                                end
+                            end,
+                            DetailMaps
+                        ),
+                        V0 = Caps1#{
+                            <<"gpu.has_ray_query">> => HasRayQuery,
+                            <<"gpu.has_int64">> => HasInt64,
+                            <<"gpu.has_bda">> => HasBda,
+                            <<"gpu.has_coop_matrix">> => HasCoopMatrix,
+                            <<"gpu.has_mesh_shader">> => HasMeshShader
+                        },
+                        V1 = case SubMins of [] -> V0; _ -> V0#{<<"gpu.min_subgroup_size">> => lists:min(SubMins)} end,
+                        case SubMaxs of [] -> V1; _ -> V1#{<<"gpu.max_subgroup_size">> => lists:max(SubMaxs)} end
+                end,
+            case HasMtl of
+                false ->
+                    Caps2;
+                true ->
+                    MtlFams = lists:usort([
+                        F || M <- DetailMaps,
+                             F <- case maps:get(<<"metal.gpu_families">>, M, []) of
+                                      L when is_list(L) -> L;
+                                      _ -> []
+                                  end,
+                             is_binary(F), byte_size(F) > 0
+                    ]),
+                    case MtlFams of
+                        [] -> Caps2;
+                        _ -> Caps2#{<<"gpu.metal_families">> => MtlFams}
+                    end
+            end
     end.
+
+has_key_prefix(Map, Prefix) when is_map(Map) ->
+    PLen = byte_size(Prefix),
+    lists:any(
+        fun(K) -> is_binary(K) andalso byte_size(K) > PLen andalso binary:part(K, 0, PLen) =:= Prefix end,
+        maps:keys(Map)
+    ).
+
+any_detail_true(DetailMaps, Key) ->
+    lists:any(fun(M) -> maps:get(Key, M, false) =:= true end, DetailMaps).
 
 unique_opt_bins(Key, Devices) ->
     lists:usort(lists:filtermap(
@@ -987,6 +1164,7 @@ format_device_line(Idx, Dev) ->
                 maps:get(accessible, Dev, undefined)
             ),
             format_opt_pci(maps:get(pci, Dev, undefined), maps:get(details, Dev, #{})),
+            format_opt_removable(maps:get(removable, Dev, undefined)),
             "state=" ++ atom_to_list(maps:get(state, Dev, unknown)),
             format_opt_driver(
                 maps:get(driver, Dev, undefined),
@@ -1168,6 +1346,11 @@ min_dev_partner(Dev, Partner) -> min(Dev, Partner).
 
 max_opt(A, undefined) -> A;
 max_opt(A, B) -> max(A, B).
+
+format_opt_removable(true) ->
+    "removable=true";
+format_opt_removable(_) ->
+    "".
 
 format_opt_driver(undefined, _) ->
     "";

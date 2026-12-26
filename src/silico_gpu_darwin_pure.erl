@@ -170,17 +170,19 @@ parse_ioreg_gpu_parents(Bin) when is_binary(Bin) ->
                     true -> true;
                     _ -> undefined
                 end,
+            ParentExternal = extract_bool_prop(PropsBin, <<"IOPCIExternal">>),
             Info4 = maybe_put(Info3, pci, ParentPci),
             Info5 = maybe_put(Info4, vram_bytes, ParentVram),
             Info6 = maybe_put(Info5, pci_tunnelled, ParentTunnelled),
+            Info7 = maybe_put(Info6, pci_external, ParentExternal),
             Acc1 =
                 case RegId of
                     undefined -> Acc;
-                    _ -> Acc#{{reg_id, RegId} => Info6}
+                    _ -> Acc#{{reg_id, RegId} => Info7}
                 end,
             case EntryName of
                 <<>> -> Acc1;
-                _ -> Acc1#{{seg, EntryName} => Info6}
+                _ -> Acc1#{{seg, EntryName} => Info7}
             end
         end,
         #{},
@@ -242,7 +244,7 @@ parse_ioreg_accelerators(Bin) when is_binary(Bin) ->
 parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) ->
     Blocks = split_ioreg_blocks(Bin, leaf_with_props),
     lists:filtermap(
-        fun(#{entry_name := EntryName, class_name := ClassName0, id := ServicePath, parent := ParentInfo, props := PropsBin}) ->
+        fun(#{entry_name := EntryName, class_name := ClassName0, reg_id := RegId, id := ServicePath, parent := ParentInfo, props := PropsBin}) ->
             MatchCat = extract_quoted_prop(PropsBin, <<"IOMatchCategory">>),
             IoClass = first_nonempty([extract_quoted_prop(PropsBin, <<"IOClass">>), ClassName0]),
             case MatchCat =:= <<"IOAccelerator">> orelse is_accelerator_class(IoClass) of
@@ -258,6 +260,7 @@ parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) 
                     ParentVram = maps:get(vram_bytes, ParentProps, undefined),
                     ParentPerf = maps:get(perf_states, ParentProps, undefined),
                     ParentTunnelled = maps:get(pci_tunnelled, ParentProps, undefined),
+                    ParentExternal = maps:get(pci_external, ParentProps, undefined),
                     ParentBareName =
                         case ParentInfo of
                             {ParentSeg, _} ->
@@ -309,11 +312,13 @@ parse_ioreg_accelerators(Bin, ParentMap) when is_binary(Bin), is_map(ParentMap) 
                     Details7 = maybe_put(Details6, <<"iokit.num_mgpus">>, NumMgpus),
                     Details8 = maybe_put(Details7, <<"iokit.num_gps">>, NumGps),
                     Details8b = maybe_put(Details8, <<"iokit.pci_tunnelled">>, ParentTunnelled),
+                    Details8c = maybe_put(Details8b, <<"iokit.pci_external">>, ParentExternal),
+                    Details8d = maybe_put(Details8c, <<"iokit.registry_id">>, opt_pos_int(RegId)),
 
                     {MinK, MaxK, Details9} =
                         case ParentPerf of
-                            {Min, Max} -> {Min, Max, Details8b#{<<"pmgr.freq_source">> => <<"perf-states">>}};
-                            undefined -> {undefined, undefined, Details8b}
+                            {Min, Max} -> {Min, Max, Details8d#{<<"pmgr.freq_source">> => <<"perf-states">>}};
+                            undefined -> {undefined, undefined, Details8d}
                         end,
 
                     Name = first_nonempty([ParentPropName, ParentBareName, strip_at_location(EntryName), <<"gpu">>]),
@@ -814,6 +819,9 @@ take_digits(_, Acc) ->
 first_nonempty([]) -> undefined;
 first_nonempty([B | _]) when is_binary(B), byte_size(B) > 0 -> B;
 first_nonempty([_ | Rest]) -> first_nonempty(Rest).
+
+opt_pos_int(N) when is_integer(N), N > 0 -> N;
+opt_pos_int(_) -> undefined.
 
 maybe_put(Map, _K, undefined) -> Map;
 maybe_put(Map, K, V) -> Map#{K => V}.

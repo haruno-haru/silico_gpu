@@ -7,6 +7,7 @@
     resolve_realpath/1,
     resolve_sysfs_realpath/1,
     read_pci_info/1,
+    detect_pci_removable/1,
     read_devfreq/1,
     read_dt_compatible/1,
     read_kgsl_max_gpuclk_fallback/3,
@@ -1466,12 +1467,13 @@ read_pci_info(PciDir, LinkReadsSafe) ->
     Pci4 = maybe_put(Pci3, subsystem_device_id, read_hex_u16(PciDir ++ "/subsystem_device")),
     Pci5 = maybe_put(Pci4, revision, mask_opt_int(read_hex_u32(PciDir ++ "/revision"), 16#ff)),
     Pci6 = maybe_put(Pci5, pci_class, mask_opt_int(read_hex_u32(PciDir ++ "/class"), 16#ffffff)),
+    Pci6b = maybe_put(Pci6, removable, detect_pci_removable(PciDir)),
     PciFinal =
         case LinkReadsSafe of
             false ->
-                Pci6;
+                Pci6b;
             true ->
-                Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed_capped(PciDir ++ "/current_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
+                Pci7 = maybe_put(Pci6b, current_link_speed_raw, read_trimmed_capped(PciDir ++ "/current_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
                 Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
                 Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed_capped(PciDir ++ "/max_link_speed", ?MAX_NUMERIC_FILE_BYTES)),
                 Pci10 = maybe_put(Pci9, max_link_width, read_pci_link_width(PciDir ++ "/max_link_width")),
@@ -1552,8 +1554,50 @@ runtime_status_detail({active, Val}) -> Val;
 runtime_status_detail({non_active, Val}) -> Val;
 runtime_status_detail(unreadable) -> <<"unreadable">>.
 
+read_pci_removable_state(Dir) ->
+    case read_trimmed_capped(Dir ++ "/removable", ?MAX_SHORT_SYSFS_BYTES) of
+        <<"removable">> -> true;
+        <<"fixed">> -> false;
+        _ -> undefined
+    end.
+
 is_pci_removable(Dir) ->
-    read_trimmed_capped(Dir ++ "/removable", ?MAX_SHORT_SYSFS_BYTES) =:= <<"removable">>.
+    read_pci_removable_state(Dir) =:= true.
+
+%% Zero-wake removable/external PCI detection: reads only sysfs `removable`
+%% on the endpoint and upstream PCI BDF bridges up to the host bus root without
+%% touching PCI config space, link attributes, or waking D3cold devices.
+-spec detect_pci_removable(string()) -> boolean() | undefined.
+detect_pci_removable(PciDir) ->
+    case read_pci_removable_state(PciDir) of
+        true ->
+            true;
+        SelfState ->
+            case walk_pci_removable_ancestors(strip_trailing_slashes(PciDir), 0) of
+                true -> true;
+                false -> SelfState
+            end
+    end.
+
+walk_pci_removable_ancestors(_Cur, 32) ->
+    false;
+walk_pci_removable_ancestors(Cur, Hops) ->
+    Parent = filename:dirname(Cur),
+    case Parent =:= Cur orelse Parent =:= "/" orelse Parent =:= "." orelse Parent =:= "" of
+        true ->
+            false;
+        false ->
+            Base = filename:basename(Parent),
+            case is_pci_host_bus_root_name(Base) orelse not is_pci_bdf_name(Base) of
+                true ->
+                    false;
+                false ->
+                    case is_pci_removable(Parent) of
+                        true -> true;
+                        false -> walk_pci_removable_ancestors(Parent, Hops + 1)
+                    end
+            end
+    end.
 
 strip_trailing_slashes("/") ->
     "/";

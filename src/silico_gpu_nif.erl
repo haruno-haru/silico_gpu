@@ -1,6 +1,14 @@
 -module(silico_gpu_nif).
 
--export([is_loaded/0, probe_raw/0, nvml_query/1, nif_disabled/0, resolve_nif_disabled/2]).
+-export([
+    is_loaded/0,
+    probe_raw/0,
+    nvml_query/1,
+    vulkan_query/0,
+    metal_query/0,
+    nif_disabled/0,
+    resolve_nif_disabled/2
+]).
 
 -on_load(init/0).
 
@@ -35,6 +43,14 @@ probe_raw() ->
 
 -spec nvml_query([binary()]) -> {ok, map()} | {error, term()}.
 nvml_query(_Slots) ->
+    {error, nif_not_loaded}.
+
+-spec vulkan_query() -> {ok, map()} | {error, term()}.
+vulkan_query() ->
+    {error, nif_not_loaded}.
+
+-spec metal_query() -> {ok, map()} | {error, term()}.
+metal_query() ->
     {error, nif_not_loaded}.
 
 -spec nif_disabled() -> boolean().

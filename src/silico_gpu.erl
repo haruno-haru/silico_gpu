@@ -14,7 +14,12 @@
 ]).
 
 -type method_opt() :: auto | nif | pure_erlang.
--type opts() :: #{method => method_opt(), nvml => boolean()}.
+-type opts() :: #{
+    method => method_opt(),
+    nvml => boolean(),
+    vulkan => boolean(),
+    metal => boolean()
+}.
 
 -spec nif_loaded() -> boolean().
 nif_loaded() ->
@@ -29,7 +34,7 @@ probe() ->
 -spec probe(opts()) -> {ok, map()} | {error, term()}.
 probe(Opts) when is_map(Opts) ->
     case validate_opts(Opts) of
-        {ok, Method, Nvml} -> do_probe(Method, Nvml);
+        {ok, Method, Nvml, Vulkan, Metal} -> do_probe(Method, Nvml, Vulkan, Metal);
         {error, _} = Err -> Err
     end.
 
@@ -79,22 +84,40 @@ format_devices(Opts) when is_map(Opts) ->
 %% ---------------- Option Validation & Live Dispatch ----------------
 
 validate_opts(Opts) ->
-    Unknown = lists:sort([K || K <- maps:keys(Opts), K =/= method, K =/= nvml]),
+    Unknown = lists:sort([
+        K || K <- maps:keys(Opts),
+             K =/= method, K =/= nvml, K =/= vulkan, K =/= metal
+    ]),
     case Unknown of
         [_ | _] ->
             {error, {unknown_options, Unknown}};
         [] ->
             Method = maps:get(method, Opts, auto),
-            case validate_method(Method) of
+            Nvml = maps:get(nvml, Opts, false),
+            Vulkan = maps:get(vulkan, Opts, false),
+            Metal = maps:get(metal, Opts, false),
+            validate_opt_values(Method, Nvml, Vulkan, Metal)
+    end.
+
+validate_opt_values(Method, Nvml, Vulkan, Metal) ->
+    case validate_method(Method) of
+        ok ->
+            case validate_bool_opt(Nvml, invalid_nvml) of
                 ok ->
-                    Nvml = maps:get(nvml, Opts, false),
-                    case validate_nvml(Nvml) of
-                        ok -> {ok, Method, Nvml};
-                        Err -> Err
+                    case validate_bool_opt(Vulkan, invalid_vulkan) of
+                        ok ->
+                            case validate_bool_opt(Metal, invalid_metal) of
+                                ok -> {ok, Method, Nvml, Vulkan, Metal};
+                                Err -> Err
+                            end;
+                        Err ->
+                            Err
                     end;
                 Err ->
                     Err
-            end
+            end;
+        Err ->
+            Err
     end.
 
 validate_method(auto) -> ok;
@@ -102,18 +125,34 @@ validate_method(nif) -> ok;
 validate_method(pure_erlang) -> ok;
 validate_method(Other) -> {error, {invalid_method, Other}}.
 
-validate_nvml(B) when is_boolean(B) -> ok;
-validate_nvml(Other) -> {error, {invalid_nvml, Other}}.
+validate_bool_opt(B, _ErrTag) when is_boolean(B) -> ok;
+validate_bool_opt(Other, ErrTag) -> {error, {ErrTag, Other}}.
 
-do_probe(pure_erlang, true) ->
+do_probe(pure_erlang, true, _Vulkan, _Metal) ->
     {error, nvml_requires_nif};
-do_probe(Method, Nvml) ->
+do_probe(pure_erlang, _Nvml, true, _Metal) ->
+    {error, vulkan_requires_nif};
+do_probe(pure_erlang, _Nvml, _Vulkan, true) ->
+    {error, metal_requires_nif};
+do_probe(Method, Nvml, Vulkan, Metal) ->
     case do_base_probe(Method) of
-        {ok, Snap, NifAvailable} ->
-            case Nvml of
-                false -> {ok, Snap};
-                true -> {ok, silico_gpu_nvml:enrich(Snap, NifAvailable)}
-            end;
+        {ok, Snap0, NifAvailable} ->
+            Snap1 =
+                case Nvml of
+                    false -> Snap0;
+                    true -> silico_gpu_nvml:enrich(Snap0, NifAvailable)
+                end,
+            Snap2 =
+                case Vulkan of
+                    false -> Snap1;
+                    true -> silico_gpu_vulkan:enrich(Snap1, NifAvailable)
+                end,
+            Snap3 =
+                case Metal of
+                    false -> Snap2;
+                    true -> silico_gpu_metal:enrich(Snap2, NifAvailable)
+                end,
+            {ok, Snap3};
         {error, _} = Err ->
             Err
     end.

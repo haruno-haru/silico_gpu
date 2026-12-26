@@ -178,6 +178,12 @@ static int dump_pci_dir(const char *pci_dir) {
         }
     }
 
+    const MockTerm *rem = map_get_atom(pci, "removable");
+    if (rem) {
+        assert(rem->kind == MOCK_T_ATOM);
+        printf("removable=%s\n", rem->u.atom);
+    }
+
     const MockTerm *ups = map_get_atom(pci, "upstream_ports");
     if (ups) {
         size_t idx = 0;
@@ -1009,6 +1015,117 @@ static void test_nvml_broken_abi_zero_leak(void) {
 
 #endif /* SILICO_GPU_HAS_NVML */
 
+static void test_zero_wake_pci_removable(const char *root) {
+    /* 1. Suspended endpoint with removable="removable" reports removable=true without link reads. */
+    char susp_br[PATH_MAX], susp_gpu[PATH_MAX];
+    assert(join_path(susp_br, sizeof(susp_br), root, "/rem/pci0000:00/0000:00:01.0"));
+    assert(join_path(susp_gpu, sizeof(susp_gpu), susp_br, "/0000:04:00.0"));
+    write_file_str(susp_br, "class", "0x060400\n");
+    write_file_str(susp_br, "removable", "fixed\n");
+    write_file_str(susp_gpu, "vendor", "0x10de\n");
+    write_file_str(susp_gpu, "device", "0x2b85\n");
+    write_file_str(susp_gpu, "removable", "removable\n");
+    write_file_str(susp_gpu, "power/runtime_status", "suspended\n");
+    write_file_str(susp_gpu, "current_link_speed", "16.0 GT/s PCIe\n");
+    {
+        ErlNifEnv env;
+        mock_env_init(&env);
+        ERL_NIF_TERM dev = enif_make_new_map(&env);
+        RuntimeStatusKind k = read_runtime_status(susp_gpu, NULL, 0);
+        assert(!runtime_status_allows_wake_reads(k));
+        attach_pci_info(&env, susp_gpu, 0, &dev);
+        const MockTerm *pci = map_get_atom(dev, "pci");
+        const MockTerm *rem = map_get_atom(pci, "removable");
+        assert(rem && rem->kind == MOCK_T_ATOM && strcmp(rem->u.atom, "true") == 0);
+        assert(map_get_atom(pci, "current_link_speed_raw") == NULL);
+        mock_env_destroy(&env);
+    }
+
+    /* 2. Suspended fixed GPU behind removable Thunderbolt bridge reports removable=true. */
+    write_file_str(susp_br, "removable", "removable\n");
+    write_file_str(susp_gpu, "removable", "fixed\n");
+    assert(detect_pci_removable(susp_gpu) == 1);
+
+    /* 3. Fixed GPU with fixed bridge reports removable=false. */
+    write_file_str(susp_br, "removable", "fixed\n");
+    write_file_str(susp_gpu, "removable", "fixed\n");
+    assert(detect_pci_removable(susp_gpu) == 0);
+
+    /* 4. Unknown/absent removable reports -1 (omitted). */
+    write_file_str(susp_gpu, "removable", "unknown\n");
+    assert(detect_pci_removable(susp_gpu) == -1);
+}
+
+static void print_mock_map(const MockTerm *m) {
+    assert(m && m->kind == MOCK_T_MAP);
+    for (size_t i = 0; i < m->u.map.count; i++) {
+        const MockTerm *k = m->u.map.entries[i].key;
+        const MockTerm *v = m->u.map.entries[i].val;
+        if (k->kind == MOCK_T_ATOM) printf("  %s=", k->u.atom);
+        else if (k->kind == MOCK_T_BIN) printf("  %.*s=", (int)k->u.bin.size, (const char *)k->u.bin.data);
+        else printf("  ?=");
+        if (v->kind == MOCK_T_BIN) printf("%.*s\n", (int)v->u.bin.size, (const char *)v->u.bin.data);
+        else if (v->kind == MOCK_T_ATOM) printf("%s\n", v->u.atom);
+        else if (v->kind == MOCK_T_UINT) printf("%llu\n", (unsigned long long)v->u.uv);
+        else if (v->kind == MOCK_T_INT) printf("%lld\n", (long long)v->u.iv);
+        else printf("<other>\n");
+    }
+}
+
+static int dump_vulkan_live(void) {
+    void *priv = NULL;
+    ErlNifEnv load_env;
+    mock_env_init(&load_env);
+    assert(on_load(&load_env, &priv, &load_env.nil_term) == 0);
+    mock_env_destroy(&load_env);
+
+    /* Call twice to verify clean vkDestroyInstance + dlclose + re-open cycle. */
+    for (int iter = 0; iter < 2; iter++) {
+        ErlNifEnv env;
+        mock_env_init_with_priv(&env, priv);
+        ERL_NIF_TERM res = nif_vulkan_query(&env, 0, NULL);
+        assert(res && res->kind == MOCK_T_TUPLE2);
+        assert(strcmp(res->u.tuple2.a->u.atom, "ok") == 0);
+        const MockTerm *body = res->u.tuple2.b;
+        const MockTerm *warns = map_get_atom(body, "warnings");
+        const MockTerm *devs = map_get_atom(body, "devices");
+        if (iter == 0) {
+            printf("warnings=%zu\n", list_len(warns));
+            const MockTerm *wc = warns;
+            while (wc && wc->kind == MOCK_T_CONS) {
+                printf("  warn=%.*s\n", (int)wc->u.cons.head->u.bin.size, (const char *)wc->u.cons.head->u.bin.data);
+                wc = wc->u.cons.tail;
+            }
+            printf("devices=%zu\n", list_len(devs));
+            size_t idx = 0;
+            const MockTerm *dc = devs;
+            while (dc && dc->kind == MOCK_T_CONS) {
+                printf("device[%zu]:\n", idx++);
+                print_mock_map(dc->u.cons.head);
+                dc = dc->u.cons.tail;
+            }
+        }
+        mock_env_destroy(&env);
+    }
+
+    /* Verify metal_query cleanly reports unsupported_os on Linux. */
+    {
+        ErlNifEnv env;
+        mock_env_init_with_priv(&env, priv);
+        ERL_NIF_TERM mres = nif_metal_query(&env, 0, NULL);
+        assert(mres && mres->kind == MOCK_T_TUPLE2);
+        const MockTerm *mwarns = map_get_atom(mres->u.tuple2.b, "warnings");
+        assert(list_contains_bin(mwarns, "metal_unavailable:unsupported_os"));
+        mock_env_destroy(&env);
+    }
+
+    ErlNifEnv unload_env;
+    mock_env_init(&unload_env);
+    on_unload(&unload_env, priv);
+    mock_env_destroy(&unload_env);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     (void)silico_mock_nif_init_unused;
 
@@ -1021,9 +1138,13 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dump-dt") == 0) {
         return dump_dt_dir(argv[2]);
     }
+    if (argc == 2 && strcmp(argv[1], "--dump-vulkan") == 0) {
+        return dump_vulkan_live();
+    }
 
     const char *root = create_temp_root();
     test_d3cold_bridge_walk_and_soc_devfreq(root);
+    test_zero_wake_pci_removable(root);
     test_bdf_and_arg_validation();
 
 #if defined(SILICO_GPU_HAS_NVML)

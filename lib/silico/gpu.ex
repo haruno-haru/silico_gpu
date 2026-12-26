@@ -21,8 +21,9 @@ defmodule Silico.GPU do
 
   ## Read-Only & Zero-Wake Guarantee
 
-  - By default (`nvml: false`), `silico_gpu` never `open()`s GPU `/dev/*` nodes,
-    never loads vendor shared libraries (`libnvidia-ml.so.1` / `Metal.framework`),
+  - By default (`nvml: false, vulkan: false, metal: false`), `silico_gpu` never
+    `open()`s GPU `/dev/*` nodes, never loads vendor or graphics API shared
+    libraries (`libnvidia-ml.so.1` / `libvulkan.so.1` / `Metal.framework`),
     never initializes OpenGL, Vulkan, CUDA, ROCm, or Metal contexts, and gates
     Linux PCIe link, upstream bridge, and `devfreq`/KGSL clock sysfs reads (across
     both PCI and SoC probes) on `power/runtime_status` (allowing wake-capable
@@ -30,7 +31,9 @@ defmodule Silico.GPU do
     `CONFIG_PM`, and recording `"unreadable"` while failing closed on `ENOTDIR`,
     read errors, empty/unknown/malformed/non-UTF-8/NUL/truncated values, or
     unresolved PCI sysfs fallbacks so runtime-suspended `D3cold` GPUs are not
-    woken). Note that Linux
+    woken). Zero-wake `removable` / external GPU detection reads only sysfs
+    `removable` attributes (Linux PCI endpoints and upstream bridges) or IOKit
+    `IOPCIExternal` / `IOPCITunnelled` properties (macOS). Note that Linux
     sysfs has no atomic check-and-read primitive, so a small TOCTOU window remains
     if a device suspends immediately after `power/runtime_status` is sampled.
   - When `:nvml` is explicitly enabled (`nvml: true`), `silico_gpu` lazily loads
@@ -41,6 +44,18 @@ defmodule Silico.GPU do
     `/dev/dri/renderD*` access or non-device files alone do not admit NVML). NVML itself opens `/dev/nvidia*` and initializes
     the NVIDIA management library (which may wake target/active NVIDIA GPUs) while
     performing strictly read-only, non-PII queries.
+  - When `:vulkan` is explicitly enabled (`vulkan: true`), `silico_gpu` lazily
+    loads `libvulkan.so.1` on Linux/Android only when at least one active,
+    non-suspended ready GPU exists, creates a minimal zero-layer Vulkan 1.1+
+    instance, queries read-only physical device properties and features (zero
+    logical device creation, zero queues, zero allocations), matches devices back
+    to base OS discovery, and cleanly destroys the instance and `dlclose`s the
+    library.
+  - When `:metal` is explicitly enabled (`metal: true`), `silico_gpu` lazily
+    loads `Metal.framework` on macOS only when at least one ready GPU exists,
+    enumerates `MTLCopyAllDevices()` read-only properties and GPU family support
+    (zero command queues), matches devices back to IOKit discovery, and cleanly
+    releases the array and `dlclose`s the framework.
   - Excludes display-only KMS controllers, BMC/2D framebuffers, and software
     rasterizers.
 
@@ -64,6 +79,16 @@ defmodule Silico.GPU do
     concurrent contention; on hosts with `> 64` eligible GPUs, a mid-chunk busy
     result preserves earlier chunks, skips remaining chunks, and sets
     `probe.complete` to `false`).
+  - `:vulkan` (`false` default) -- when `true`, performs opt-in read-only Vulkan
+    1.1+ capability enrichment (`libvulkan.so.1`) on Linux/Android for active,
+    non-suspended ready GPUs. Requires the C11 NIF (`method: :pure_erlang,
+    vulkan: true` returns `{:error, :vulkan_requires_nif}`). Uses non-blocking
+    dirty I/O session admission (`"vulkan_unavailable:busy"` on contention).
+  - `:metal` (`false` default) -- when `true`, performs opt-in read-only Metal
+    capability enrichment (`Metal.framework`) on macOS for ready GPUs. Requires
+    the C11 NIF (`method: :pure_erlang, metal: true` returns
+    `{:error, :metal_requires_nif}`). Uses non-blocking dirty I/O session
+    admission (`"metal_unavailable:busy"` on contention).
 
   To disable NIF compilation and loading, set `SILICO_GPU_NO_NIF=1` or
   `SILICO_GPU_PURE_ERLANG=1`, or configure `config :silico_gpu, nif: false`.
@@ -72,7 +97,11 @@ defmodule Silico.GPU do
 
   alias Silico.GPU.Types.{Device, Host, PCI, Probe, Snapshot}
 
-  @type opt :: {:method, :auto | :nif | :pure_erlang} | {:nvml, boolean()}
+  @type opt ::
+          {:method, :auto | :nif | :pure_erlang}
+          | {:nvml, boolean()}
+          | {:vulkan, boolean()}
+          | {:metal, boolean()}
 
   @doc "Returns `true` if the optional C11 NIF is loaded and enabled in the current BEAM node."
   @spec nif_loaded?() :: boolean()
@@ -158,7 +187,7 @@ defmodule Silico.GPU do
   end
 
   defp normalize_opts(opts) do
-    case Keyword.validate(opts, method: :auto, nvml: false) do
+    case Keyword.validate(opts, method: :auto, nvml: false, vulkan: false, metal: false) do
       {:ok, valid} ->
         {:ok, Map.new(valid)}
 
@@ -186,6 +215,7 @@ defmodule Silico.GPU do
       state: m.state,
       device_path: u(Map.get(m, :device_path)),
       accessible: u(Map.get(m, :accessible)),
+      removable: u(Map.get(m, :removable)),
       memory_model: m.memory_model,
       vram_bytes: u(Map.get(m, :vram_bytes)),
       compute_units: u(Map.get(m, :compute_units)),

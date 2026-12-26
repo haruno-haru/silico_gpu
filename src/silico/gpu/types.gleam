@@ -109,6 +109,7 @@ pub type Device {
     state: DeviceState,
     device_path: Result(String, Nil),
     accessible: Result(Bool, Nil),
+    removable: Result(Bool, Nil),
     memory_model: MemoryModel,
     vram_bytes: Result(Int, Nil),
     compute_units: Result(Int, Nil),
