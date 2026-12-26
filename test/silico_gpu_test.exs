@@ -77,7 +77,10 @@ defmodule Silico.GPUTest do
     assert {:error, {:invalid_nvml, "yes"}} = GPU.probe(nvml: "yes")
     assert {:error, {:invalid_nvml, "/tmp/libnvml.so"}} = GPU.probe(nvml: "/tmp/libnvml.so")
     assert {:error, {:invalid_vulkan, "yes"}} = GPU.probe(vulkan: "yes")
-    assert {:error, {:invalid_vulkan, "/tmp/libvulkan.so"}} = GPU.probe(vulkan: "/tmp/libvulkan.so")
+
+    assert {:error, {:invalid_vulkan, "/tmp/libvulkan.so"}} =
+             GPU.probe(vulkan: "/tmp/libvulkan.so")
+
     assert {:error, {:invalid_metal, "yes"}} = GPU.probe(metal: "yes")
     assert {:error, {:invalid_metal, 1}} = GPU.probe(metal: 1)
     assert {:error, :nvml_requires_nif} = GPU.probe(method: :pure_erlang, nvml: true)
